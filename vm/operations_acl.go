@@ -36,11 +36,18 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 		var (
 			y, x              = stack.Back(1), stack.peek()
 			slot              = common.Hash(x.Bytes32())
-			current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), slot)
 			cost              = uint64(0)
+			current, original common.Hash
+			slotPresent       bool
 		)
+		if flat, ok := evm.StateDB.(*FlatState); ok {
+			current, original, slotPresent = flat.slot(contract.Address(), slot)
+		} else {
+			current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), slot)
+			_, slotPresent = evm.StateDB.SlotInAccessList(contract.Address(), slot)
+		}
 		// Check slot presence in the access list
-		if _, slotPresent := evm.StateDB.SlotInAccessList(contract.Address(), slot); !slotPresent {
+		if !slotPresent {
 			cost = params.ColdSloadCostEIP2929
 			// If the caller cannot afford the cost, this change will be rolled back
 			evm.StateDB.AddSlotToAccessList(contract.Address(), slot)

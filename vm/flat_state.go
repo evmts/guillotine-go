@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 
@@ -33,8 +34,11 @@ type FlatState struct {
 	published   int
 	// One plus the index of the most recent address and slot entries.
 	lastAddress, lastSlot int
-	// Active precompiles below 0x200 are warm without a table entry.
+	// Active precompiles below 0x200 are warm without a table entry. The
+	// bitmap is rebuilt only when the list passed to Prepare changes.
 	precompiles [8]uint64
+	active      []common.Address
+	high        []common.Address // active precompiles outside the bitmap
 	code        codeCache
 }
 type slotKey struct {
@@ -68,6 +72,7 @@ type logRecord struct {
 type codeCache struct {
 	buckets []uint32
 	entries []codeEntry
+	last    int // one plus the index of the most recent entry
 	// A code mutation happened since the last transaction boundary, so a
 	// rollback may restore different code.
 	mutated bool
@@ -105,7 +110,7 @@ func NewBufferedState(db StateDB) *FlatState {
 func (s *FlatState) Release() {
 	s.reset()
 	s.dropCode()
-	*s = FlatState{buckets: s.buckets, entries: s.entries, undo: s.undo, checkpoints: s.checkpoints, logs: s.logs, logData: s.logData,
+	*s = FlatState{buckets: s.buckets, entries: s.entries, undo: s.undo, checkpoints: s.checkpoints, logs: s.logs, logData: s.logData, active: s.active[:0], high: s.high[:0],
 		code: codeCache{buckets: s.code.buckets, entries: s.code.entries}}
 	flatBuffers.Put(s)
 }
@@ -132,6 +137,21 @@ func (s *FlatState) AddLog(log *types.Log) {
 	s.publishLogs()
 	s.StateDB.AddLog(log)
 }
+func sameAddress(a, b *common.Address) bool {
+	return binary.LittleEndian.Uint64(a[:]) == binary.LittleEndian.Uint64(b[:]) &&
+		binary.LittleEndian.Uint64(a[8:]) == binary.LittleEndian.Uint64(b[8:]) &&
+		binary.LittleEndian.Uint32(a[16:]) == binary.LittleEndian.Uint32(b[16:])
+}
+
+// is compares keys a word at a time, starting with the low-order bytes of
+// the slot number, where neighbouring slots differ.
+func (k *slotKey) is(o *slotKey) bool {
+	return binary.LittleEndian.Uint64(k.key[24:]) == binary.LittleEndian.Uint64(o.key[24:]) &&
+		binary.LittleEndian.Uint64(k.key[16:]) == binary.LittleEndian.Uint64(o.key[16:]) &&
+		binary.LittleEndian.Uint64(k.key[8:]) == binary.LittleEndian.Uint64(o.key[8:]) &&
+		binary.LittleEndian.Uint64(k.key[:]) == binary.LittleEndian.Uint64(o.key[:]) &&
+		k.addressOnly == o.addressOnly && sameAddress(&k.address, &o.address)
+}
 func mix(a, b uint64) uint64 {
 	hi, lo := bits.Mul64(a, b)
 	return hi ^ lo
@@ -150,7 +170,7 @@ func (s *FlatState) hash(k *slotKey) uint64 {
 func (s *FlatState) bucket(k *slotKey) int {
 	mask := len(s.buckets) - 1
 	i := int(s.hash(k)) & mask
-	for s.buckets[i] != 0 && s.entries[s.buckets[i]-1].key != *k {
+	for s.buckets[i] != 0 && !s.entries[s.buckets[i]-1].key.is(k) {
 		i = (i + 1) & mask
 	}
 	return i
@@ -160,7 +180,7 @@ func (s *FlatState) index(k *slotKey) int {
 	if k.addressOnly {
 		last = &s.lastAddress
 	}
-	if i := *last - 1; i >= 0 && s.entries[i].key == *k {
+	if i := *last - 1; i >= 0 && s.entries[i].key.is(k) {
 		return i
 	}
 	if len(s.entries)*2 >= len(s.buckets) {
@@ -232,7 +252,6 @@ func (s *FlatState) Finalise(deleteEmpty bool) {
 func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, dest *common.Address, pre []common.Address, list types.AccessList) {
 	s.flush()
 	s.publishLogs()
-	s.precompiles = [8]uint64{}
 	if len(s.checkpoints) == 0 {
 		s.reset()
 		s.settleCode()
@@ -248,18 +267,25 @@ func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, des
 		s.StateDB.Prepare(r, sender, coinbase, dest, pre, list)
 	}
 	if !r.IsBerlin {
+		s.precompiles, s.active, s.high = [8]uint64{}, s.active[:0], s.high[:0]
 		return
+	}
+	if !slices.Equal(pre, s.active) {
+		s.precompiles, s.active, s.high = [8]uint64{}, append(s.active[:0], pre...), s.high[:0]
+		for i := range pre {
+			if n, ok := lowAddress(&pre[i]); ok {
+				s.precompiles[n>>6] |= 1 << (n & 63)
+			} else {
+				s.high = append(s.high, pre[i])
+			}
+		}
 	}
 	s.AddAddressToAccessList(sender)
 	if dest != nil {
 		s.AddAddressToAccessList(*dest)
 	}
-	for _, a := range pre {
-		if n, ok := lowAddress(&a); ok {
-			s.precompiles[n>>6] |= 1 << (n & 63)
-		} else {
-			s.AddAddressToAccessList(a)
-		}
+	for _, a := range s.high {
+		s.AddAddressToAccessList(a)
 	}
 	if r.IsShanghai {
 		s.AddAddressToAccessList(coinbase)
@@ -352,6 +378,12 @@ func (s *FlatState) load(a *common.Address, k *common.Hash, lists bool) (common.
 	}
 	return v.current, cold
 }
+
+// slot returns what SSTORE pricing needs from one table lookup.
+func (s *FlatState) slot(a common.Address, k common.Hash) (current, original common.Hash, warm bool) {
+	v := &s.entries[s.storage(a, k)].value
+	return v.current, v.original, v.warm
+}
 func (s *FlatState) GetStateAndCommittedState(a common.Address, k common.Hash) (common.Hash, common.Hash) {
 	i := s.storage(a, k)
 	v := &s.entries[i].value
@@ -393,6 +425,7 @@ func (s *FlatState) dropCode() {
 		clear(s.code.buckets)
 		clear(s.code.entries)
 		s.code.entries = s.code.entries[:0]
+		s.code.last = 0
 	}
 }
 
@@ -412,6 +445,9 @@ func (s *FlatState) settleCode() {
 }
 func (s *FlatState) codeEntry(a *common.Address) *codeEntry {
 	c := &s.code
+	if i := c.last - 1; i >= 0 && sameAddress(&c.entries[i].address, a) {
+		return &c.entries[i]
+	}
 	if len(c.entries)*2 >= len(c.buckets) {
 		c.buckets = make([]uint32, max(16, len(c.buckets)*2))
 		for i := range c.entries {
@@ -423,14 +459,15 @@ func (s *FlatState) codeEntry(a *common.Address) *codeEntry {
 		c.entries = append(c.entries, codeEntry{address: *a, code: s.StateDB.GetCode(*a)})
 		c.buckets[b] = uint32(len(c.entries))
 	}
-	return &c.entries[c.buckets[b]-1]
+	c.last = int(c.buckets[b])
+	return &c.entries[c.last-1]
 }
 func (s *FlatState) codeBucket(a *common.Address) int {
 	c := &s.code
 	mask := len(c.buckets) - 1
 	h := mix(binary.LittleEndian.Uint64(a[:])^s.secret[0], binary.LittleEndian.Uint64(a[8:])^s.secret[1])
 	i := int(mix(h^uint64(binary.LittleEndian.Uint32(a[16:])), s.secret[4])) & mask
-	for c.buckets[i] != 0 && c.entries[c.buckets[i]-1].address != *a {
+	for c.buckets[i] != 0 && !sameAddress(&c.entries[c.buckets[i]-1].address, a) {
 		i = (i + 1) & mask
 	}
 	return i

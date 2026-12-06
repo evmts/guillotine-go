@@ -39,7 +39,7 @@ type heatEntry struct {
 // that runs and not the size of the contract.
 const (
 	hotCalls = 2
-	hotEdges = 2
+	hotEdges = 8
 )
 
 // Items above the opcode range. A K suffix marks a constant operand folded
@@ -99,7 +99,9 @@ type schedule struct {
 	table  *JumpTable
 	items  []DispatchItem
 	words  []U256
-	labels []uint32
+	// labels maps a byte offset to its label through pages of 256 offsets,
+	// allocated when a region is first compiled.
+	labels []*[256]uint32
 	ops    []pending
 }
 
@@ -112,12 +114,26 @@ type pending struct {
 }
 
 func newSchedule(code []byte, table *JumpTable) *schedule {
-	return &schedule{code: code, table: table, labels: make([]uint32, len(code)+1)}
+	return &schedule{code: code, table: table, labels: make([]*[256]uint32, len(code)>>8+1)}
+}
+func (s *schedule) label(pc int) uint32 {
+	if page := s.labels[pc>>8]; page != nil {
+		return page[pc&255]
+	}
+	return 0
+}
+func (s *schedule) setLabel(pc int, l uint32) {
+	page := s.labels[pc>>8]
+	if page == nil {
+		page = new([256]uint32)
+		s.labels[pc>>8] = page
+	}
+	page[pc&255] = l
 }
 
 // entry returns the item index for a known instruction boundary.
 func (s *schedule) entry(pc int) int {
-	if l := s.labels[pc]; l != 0 {
+	if l := s.label(pc); l != 0 {
 		return int(l&^jumpdestLabel) - 1
 	}
 	return s.compile(pc)
@@ -128,7 +144,7 @@ func (s *schedule) target(dest uint64) int {
 	if dest >= uint64(len(s.code)) || OpCode(s.code[dest]) != JUMPDEST {
 		return -1
 	}
-	if l := s.labels[dest]; l != 0 {
+	if l := s.label(int(dest)); l != 0 {
 		return int(l&^jumpdestLabel) - 1
 	}
 	if !instructionBoundary(s.code, int(dest)) {
@@ -143,12 +159,12 @@ func (s *schedule) target(dest uint64) int {
 func (s *schedule) compile(pc int) int {
 	first := len(s.items)
 	for limit := first + 384; ; {
-		if l := s.labels[pc]; l != 0 {
+		if l := s.label(pc); l != 0 {
 			s.items = append(s.items, DispatchItem{op: linkOp, arg: l &^ jumpdestLabel})
 			break
 		}
 		if pc == len(s.code) {
-			s.labels[pc] = uint32(len(s.items) + 1)
+			s.setLabel(pc, uint32(len(s.items)+1))
 			s.items = append(s.items, DispatchItem{op: uint16(STOP)})
 			break
 		}
@@ -184,7 +200,7 @@ func (s *schedule) block(pc int) (int, bool) {
 	if OpCode(code[pc]) == JUMPDEST {
 		label |= jumpdestLabel
 	}
-	s.labels[pc] = label
+	s.setLabel(pc, label)
 	s.items = append(s.items, DispatchItem{op: blockOp, pc: uint32(pc)})
 	ops := s.ops[:0]
 	low, high, delta, gas := 0, 1024, 0, uint64(0)

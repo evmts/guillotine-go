@@ -412,8 +412,11 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	// We do an AddBalance of zero here, just in order to trigger a touch.
 	// This doesn't matter on Mainnet, where all empties are gone at the time of Byzantium,
 	// but is the correct thing to do and matters on other networks, in tests, and potential
-	// future scenarios
-	evm.StateDB.AddBalance(addr, &zeroValue, tracing.BalanceChangeTouchAccount)
+	// future scenarios. An account that has code exists and is not empty, so
+	// touching it changes nothing and the trie backend is left alone.
+	if flat, ok := evm.StateDB.(*FlatState); !ok || len(flat.GetCode(addr)) == 0 {
+		evm.StateDB.AddBalance(addr, &zeroValue, tracing.BalanceChangeTouchAccount)
+	}
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(p, input, gas, evm.Config.Tracer)
@@ -487,21 +490,27 @@ func (evm *EVM) create(caller common.Address, code []byte, gas uint64, value *ui
 	// - the nonce is non-zero
 	// - the code is non-empty
 	// - the storage is non-empty
-	contractHash := evm.StateDB.GetCodeHash(address)
-	storageRoot := evm.StateDB.GetStorageRoot(address)
-	if evm.StateDB.GetNonce(address) != 0 ||
-		(contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) || // non-empty code
-		(storageRoot != (common.Hash{}) && storageRoot != types.EmptyRootHash) { // non-empty storage
-		if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-			evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
+	//
+	// An absent account meets none of them. Asking once whether it exists
+	// spares the trie backend, which does not cache absence, three lookups.
+	exists := evm.StateDB.Exist(address)
+	if exists {
+		contractHash := evm.StateDB.GetCodeHash(address)
+		storageRoot := evm.StateDB.GetStorageRoot(address)
+		if evm.StateDB.GetNonce(address) != 0 ||
+			(contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) || // non-empty code
+			(storageRoot != (common.Hash{}) && storageRoot != types.EmptyRootHash) { // non-empty storage
+			if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+				evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
+			}
+			return nil, common.Address{}, 0, ErrContractAddressCollision
 		}
-		return nil, common.Address{}, 0, ErrContractAddressCollision
 	}
 	// Create a new account on the state only if the object was not present.
 	// It might be possible the contract code is deployed to a pre-existent
 	// account with non-zero balance.
 	snapshot := evm.StateDB.Snapshot()
-	if !evm.StateDB.Exist(address) {
+	if !exists {
 		evm.StateDB.CreateAccount(address)
 	}
 	// CreateContract means that regardless of whether the account previously existed

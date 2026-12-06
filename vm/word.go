@@ -112,6 +112,12 @@ func (z *U256) remainder(x, y *U256) {
 	a, b := *x, *y
 	(*uint256.Int)(z).Mod((*uint256.Int)(&a), (*uint256.Int)(&b))
 }
+
+// set copies a word limb by limb. A whole-array assignment between two
+// pointers that may alias compiles to a memmove call.
+func (z *U256) set(x *U256) {
+	z[0], z[1], z[2], z[3] = x[0], x[1], x[2], x[3]
+}
 func (x *U256) zero() bool { return x[0]|x[1]|x[2]|x[3] == 0 }
 
 // less reports x < y as 0 or 1.

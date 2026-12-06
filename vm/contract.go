@@ -71,7 +71,7 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	if OpCode(c.Code[udest]) != JUMPDEST {
 		return false
 	}
-	if c.lastJump == udest+1 || c.schedule != nil && c.schedule.labels[udest] != 0 {
+	if c.lastJump == udest+1 || c.schedule != nil && c.schedule.label(int(udest)) != 0 {
 		return true
 	}
 	if !instructionBoundary(c.Code, int(udest)) {
