@@ -22,6 +22,10 @@ DEPS_URL=$("$CFBOX" sign --hours 24 cache/guillotine-cc-deps.tzst)
 EEST_URL=$("$CFBOX" sign --hours 24 cache/guillotine-eest-v21.0.3.tzst)
 GUIL_URL=$("$CFBOX" sign --hours 24 cache/evm2-turbo-guillotine-bins.tzst)
 W45_URL=$("$CFBOX" sign --hours 24 cache/evm2-turbo-workloads-45.tzst)
+BENCH_BASELINE_URL=""
+if [[ "$NEED_BENCH" == "1" ]]; then
+  BENCH_BASELINE_URL=$("$CFBOX" sign --hours 24 cache/guillotine-go-m3-bench)
+fi
 GO_CACHE_URL=$("$CFBOX" sign --hours 24 cache/guillotine-go-cache.tzst)
 
 "$CFBOX" run --cpu 4 --r2 \
@@ -30,6 +34,7 @@ GO_CACHE_URL=$("$CFBOX" sign --hours 24 cache/guillotine-go-cache.tzst)
   --env "EEST_URL=$EEST_URL" \
   --env "GUIL_URL=$GUIL_URL" \
   --env "W45_URL=$W45_URL" \
+  --env "BENCH_BASELINE_URL=$BENCH_BASELINE_URL" \
   --env "GO_CACHE_URL=$GO_CACHE_URL" \
   --env "NEED_EEST=$NEED_EEST" \
   --env "NEED_BENCH=$NEED_BENCH" \
