@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bytes"
+	"fmt"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
@@ -97,16 +98,23 @@ func TestMemoryFusions(t *testing.T) {
 		ops []byte
 		tag uint16
 	}{
-		{[]byte{0x80, 0x01, 0x51}, dupAddLoad},
-		{[]byte{0x51, 0x60, 0x04, 0x1d}, loadShiftSigned},
-		{append(append([]byte{0x73}, bytes.Repeat([]byte{0xff}, 20)...), 0x16), mask160},
+		{[]byte{0x80, 0x01, 0x51}, dupAdd},
+		{[]byte{0x51, 0x60, 0x04, 0x1d}, sarK},
+		{append(append([]byte{0x73}, bytes.Repeat([]byte{0xff}, 20)...), 0x16), andK},
+		{[]byte{0x60, 0x40, 0x51, 0x01}, mloadK},
+		{[]byte{0x60, 0x07, 0x90, 0x04}, divK},
+		{[]byte{0x60, 0x07, 0x90, 0x03}, subK},
+		{[]byte{0x80, 0x15, 0x61, 0x00, 0x00, 0x57}, dupJumpi},
+		{[]byte{0x80, 0x10, 0x15, 0x61, 0x00, 0x00, 0x57}, ltJumpi},
+		{[]byte{0x80, 0x91, 0x50}, swapPop},
 	}
 	for _, tc := range patterns {
 		// Store 0x80 at word zero, leave an offset on the stack, apply the
 		// sequence and return the resulting word.
 		code := append([]byte{0x60, 0x80, 0x5f, 0x52, 0x5f, 0x5b}, tc.ops...)
 		code = append(code, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3)
-		sched := compile(code, &osakaInstructionSet)
+		sched := newSchedule(code, &osakaInstructionSet)
+		sched.entry(0)
 		found := false
 		for _, it := range sched.items {
 			found = found || it.op == tc.tag
@@ -128,10 +136,81 @@ func TestMemoryFusions(t *testing.T) {
 					got, left, fault = out, c.Gas, err
 					continue
 				}
-				if err != fault || !bytes.Equal(got, out) || (err == nil && c.Gas != left) {
-					t.Fatalf("tier mismatch code=%x gas=%d", code, gas)
+				if fmt.Sprint(err) != fmt.Sprint(fault) || !bytes.Equal(got, out) || (err == nil && c.Gas != left) {
+					t.Fatalf("tier mismatch code=%x gas=%d: %v, %v", code, gas, err, fault)
 				}
 			}
+		}
+	}
+}
+
+// Random programs over the opcodes the compiled loop handles inline must
+// behave identically in the baseline loop: same error, output and gas.
+func TestTierEquivalence(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 5))
+	plain := []OpCode{POP, ADD, SUB, MUL, DIV, MOD, SDIV, SMOD, ADDMOD, MULMOD, SIGNEXTEND, LT, GT, SLT, SGT, EQ, ISZERO, AND, OR, XOR, NOT, BYTE, SHL, SHR, SAR,
+		MLOAD, MSTORE, MSTORE8, MSIZE, GAS, PC, JUMPDEST, CALLDATALOAD, CALLDATASIZE, CALLVALUE, CALLER, ADDRESS, RETURNDATASIZE, PUSH0, MCOPY,
+		DUP1, DUP2, DUP3, DUP4, DUP5, SWAP1, SWAP2, SWAP3, SWAP4, ISZERO, ADD, SUB, DUP1, DUP2, SWAP1, POP, JUMPDEST, LT, GT, EQ}
+	input := bytes.Repeat([]byte{0xa5, 0x01}, 40)
+	for round := 0; round < 4000; round++ {
+		var code []byte
+		var dests, jumps []int
+		for i := 0; i < 6; i++ {
+			code = append(code, byte(PUSH1), byte(r.IntN(70)))
+		}
+		for n := 5 + r.IntN(60); n > 0; n-- {
+			switch k := r.IntN(10); {
+			case k < 3:
+				code = append(code, byte(PUSH1), byte(r.IntN(256)))
+				if r.IntN(4) == 0 {
+					code[len(code)-1] = byte(r.IntN(8) * 32)
+				}
+			case k == 3:
+				size := 1 + r.IntN(32)
+				code = append(code, byte(PUSH1)+byte(size-1))
+				for ; size > 0; size-- {
+					code = append(code, byte(r.Uint32()))
+				}
+			case k == 4:
+				// A two-byte destination, patched once the layout is known.
+				jumps = append(jumps, len(code)+1)
+				code = append(code, byte(PUSH2), 0, 0, byte(JUMPI)-byte(r.IntN(8)/7))
+			default:
+				op := plain[r.IntN(len(plain))]
+				if op == JUMPDEST {
+					dests = append(dests, len(code))
+				}
+				code = append(code, byte(op))
+			}
+		}
+		code = append(code, byte(PUSH0), byte(MSTORE), byte(PUSH1), 64, byte(PUSH0), byte(RETURN)+byte(r.IntN(2)*10))
+		for _, at := range jumps {
+			dest := r.IntN(len(code) + 3)
+			if len(dests) > 0 && r.IntN(4) != 0 {
+				dest = dests[r.IntN(len(dests))]
+			}
+			code[at], code[at+1] = byte(dest>>8), byte(dest)
+		}
+		gas := uint64(20 + r.IntN(3000))
+		hash := crypto.Keccak256Hash(code)
+		var want string
+		for _, tier := range []Tier{Tier0, Tier1, Adaptive, Adaptive, Adaptive, Adaptive} {
+			e := &EVM{Config: Config{Tier: tier}, table: &osakaInstructionSet}
+			var got string
+			for range 1 + 3*int(1-tier%2) {
+				c := NewContract(common.Address{1}, common.Address{2}, uint256.NewInt(7), gas)
+				c.SetCallCode(hash, code)
+				out, err := e.Run(c, input, false)
+				got = fmt.Sprintf("%v %x", err, out)
+				if err == nil || err == ErrExecutionReverted {
+					got += fmt.Sprint(" ", c.Gas)
+				}
+				if tier != Tier0 && got != want {
+					t.Fatalf("round %d tier %d code %x gas %d:\n got %s\nwant %s", round, tier, code, gas, got, want)
+				}
+			}
+			e.Release()
+			want = got
 		}
 	}
 }

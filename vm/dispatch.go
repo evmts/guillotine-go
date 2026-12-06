@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/math"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"sync"
 	"unsafe"
@@ -69,6 +70,10 @@ func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 	if k == cache.first {
 		return &cache.firstHeat
 	}
+	recent := &cache.recent[k.hash[31]&7]
+	if recent.key == k {
+		return recent.entry
+	}
 	if cache.entries == nil {
 		cache.entries = make(map[codeKey]*heatEntry)
 	}
@@ -80,23 +85,24 @@ func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 		entry = new(heatEntry)
 		cache.entries[k] = entry
 	}
+	*recent = recentHeat{k, entry}
 	return entry
 }
 func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 	c := f.scope.Contract
-	var local heatEntry
-	var heat *heatEntry
-	if evm.Config.Tier != Tier0 && uint64(len(c.Code)) <= 1<<30 {
-		heat = evm.heat(c, &local)
-		if evm.Config.Tier == Tier1 || heat.plan != nil || heat.calls >= 3 {
-			if heat.plan == nil {
-				heat.plan = compile(c.Code, evm.table)
-			}
-			c.schedule = heat.plan
-			return evm.scheduled(f, 0)
-		}
-		heat.calls++
+	if evm.Config.Tier == Tier0 || uint64(len(c.Code)) > 1<<30 {
+		return evm.baseline(f, nil)
 	}
+	var local heatEntry
+	heat := evm.heat(c, &local)
+	if evm.Config.Tier == Tier1 || heat.calls >= hotCalls {
+		if heat.plan == nil {
+			heat.plan = newSchedule(c.Code, evm.table)
+		}
+		c.schedule = heat.plan
+		return evm.scheduled(f, heat.plan.entry(0))
+	}
+	heat.calls++
 	return evm.baseline(f, heat)
 }
 func stackCheck(st *Stack, low, high int) error {
@@ -131,185 +137,522 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 		f.pc++
 		if heat != nil && f.pc <= pc && (op == JUMP || op == JUMPI) {
 			heat.backedges++
-			// Compilation scans the entire bytecode. Charge more loop
-			// visits for large contracts whose cold path runs a tiny prefix.
-			if heat.backedges >= 3+len(c.Code)/256 {
+			if heat.backedges >= hotEdges {
 				if heat.plan == nil {
-					heat.plan = compile(c.Code, evm.table)
+					heat.plan = newSchedule(c.Code, evm.table)
 				}
 				c.schedule = heat.plan
-				return evm.scheduled(f, int(c.schedule.labels[f.pc])-1)
+				return evm.scheduled(f, heat.plan.entry(int(f.pc)))
 			}
 		}
 	}
 	return nil, nil
 }
+
+// expand charges for and performs the memory growth an n-byte access at
+// offset needs. It returns the gas left.
+func (m *Memory) expand(offset, n, gas uint64) (uint64, error) {
+	if offset > 0x1fffffffe0-n {
+		return gas, ErrGasUintOverflow
+	}
+	size := (offset + n + 31) &^ 31
+	cost, err := memoryGasCost(m, size)
+	if err != nil {
+		return gas, err
+	}
+	if gas < cost {
+		return gas, ErrOutOfGas
+	}
+	m.Resize(size)
+	return gas - cost, nil
+}
+
+// scheduled runs compiled items from item index ip. The stack pointer and
+// the gas counter live in locals; the frame's Stack and the contract's Gas
+// are written back before any code outside this loop can observe them.
 func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
-	c := f.scope.Contract
-	s := c.schedule
-	st := &f.stack
+	var (
+		c       = f.scope.Contract
+		s       = c.schedule
+		st      = &f.stack
+		mem     = &f.memory
+		flat, _ = evm.StateDB.(*FlatState)
+		lists   = evm.table[SLOAD].dynamicGas != nil // EIP-2929 prices SLOAD by warmth
+		base    = unsafe.Pointer(&f.words[0])
+		sp      = unsafe.Add(base, len(st.data)*32)
+		gas     = c.Gas
+		items   = unsafe.Pointer(unsafe.SliceData(s.items))
+		words   = unsafe.Pointer(unsafe.SliceData(s.words))
+		labels  = unsafe.Pointer(unsafe.SliceData(s.labels))
+		size    = uint64(len(s.code))
+		next    = unsafe.Add(items, ip*16)
+		item    *DispatchItem
+		dest    *U256
+		taken   bool
+		op      OpCode
+		n       int
+		at      int
+		err     error
+		res     []byte
+	)
 	for {
-		// Every jump target resolves to a block header. Fallthrough always
-		// terminates at the STOP sentinel emitted by compile.
-		item := *(*DispatchItem)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(s.items)), uintptr(ip)*unsafe.Sizeof(DispatchItem{})))
-		ip++
+		item = (*DispatchItem)(next)
+		next = unsafe.Add(next, 16)
 		switch item.op {
 		case blockOp:
-			if st.len() < int(item.low) || st.len() > int(item.high) || c.Gas < uint64(item.arg) {
-				// Replay just this failing path in order so an earlier side effect or
-				// a more specific error has the same behavior as the baseline.
-				f.pc = uint64(item.pc)
+			n = int(uintptr(sp)-uintptr(base)) >> 5
+			if n < int(item.low) || n > int(item.high) || gas < uint64(item.arg) {
+				// Replay the failing block one opcode at a time so that an
+				// earlier side effect or a more specific error is preserved.
+				st.data, c.Gas, f.pc = f.words[:n], gas, uint64(item.pc)
 				return evm.baseline(f, nil)
 			}
-			c.Gas -= uint64(item.arg)
+			gas -= uint64(item.arg)
 			continue
-		case uint16(JUMPDEST):
+		case smallOp:
+			*(*U256)(sp) = U256{uint64(item.arg)}
+			sp = unsafe.Add(sp, 32)
+			continue
+		case wordOp:
+			*(*U256)(sp) = *(*U256)(unsafe.Add(words, uintptr(item.arg)*32))
+			sp = unsafe.Add(sp, 32)
 			continue
 		case uint16(POP):
-			st.pop()
+			sp = unsafe.Add(sp, -32)
 			continue
-		case uint16(ADD), uint16(SUB), uint16(MUL):
-			a := U256(st.pop())
-			v := (*U256)(st.peek())
-			switch OpCode(item.op) {
-			case ADD:
-				*v = a.add(*v)
-			case SUB:
-				*v = a.sub(*v)
-			case MUL:
-				*v = a.mul(*v)
-			}
+		case uint16(DUP1), uint16(DUP2), uint16(DUP3), uint16(DUP4), uint16(DUP5), uint16(DUP6), uint16(DUP7), uint16(DUP8),
+			uint16(DUP9), uint16(DUP10), uint16(DUP11), uint16(DUP12), uint16(DUP13), uint16(DUP14), uint16(DUP15), uint16(DUP16):
+			*(*U256)(sp) = *slot(sp, int(item.op)-int(DUP1)+1)
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(SWAP1), uint16(SWAP2), uint16(SWAP3), uint16(SWAP4), uint16(SWAP5), uint16(SWAP6), uint16(SWAP7), uint16(SWAP8),
+			uint16(SWAP9), uint16(SWAP10), uint16(SWAP11), uint16(SWAP12), uint16(SWAP13), uint16(SWAP14), uint16(SWAP15), uint16(SWAP16):
+			a, b := slot(sp, 1), slot(sp, int(item.op)-int(SWAP1)+2)
+			*a, *b = *b, *a
+			continue
+		case swapPop:
+			*slot(sp, int(item.high)+1) = *slot(sp, 1)
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(ADD):
+			slot(sp, 2).sum(slot(sp, 1), slot(sp, 2))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SUB):
+			slot(sp, 2).diff(slot(sp, 1), slot(sp, 2))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(MUL):
+			slot(sp, 2).product(slot(sp, 1), slot(sp, 2))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(DIV):
+			slot(sp, 2).quotient(slot(sp, 1), slot(sp, 2))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(MOD):
+			slot(sp, 2).remainder(slot(sp, 1), slot(sp, 2))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SDIV):
+			a, b := (*uint256.Int)(slot(sp, 1)), (*uint256.Int)(slot(sp, 2))
+			b.SDiv(a, b)
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SMOD):
+			a, b := (*uint256.Int)(slot(sp, 1)), (*uint256.Int)(slot(sp, 2))
+			b.SMod(a, b)
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(ADDMOD):
+			a, b, m := (*uint256.Int)(slot(sp, 1)), (*uint256.Int)(slot(sp, 2)), (*uint256.Int)(slot(sp, 3))
+			m.AddMod(a, b, m)
+			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(MULMOD):
+			a, b, m := (*uint256.Int)(slot(sp, 1)), (*uint256.Int)(slot(sp, 2)), (*uint256.Int)(slot(sp, 3))
+			m.MulMod(a, b, m)
+			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(SIGNEXTEND):
+			a, b := (*uint256.Int)(slot(sp, 1)), (*uint256.Int)(slot(sp, 2))
+			b.ExtendSign(b, a)
+			sp = unsafe.Add(sp, -32)
+			continue
+		case addK:
+			slot(sp, 1).sum(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case subK:
+			slot(sp, 1).diff(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case rsubK:
+			slot(sp, 1).diff((*U256)(unsafe.Add(words, uintptr(item.arg)*32)), slot(sp, 1))
+			continue
+		case mulK:
+			slot(sp, 1).product(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case divK:
+			slot(sp, 1).quotient(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case andK:
+			a, b := slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32))
+			a[0], a[1], a[2], a[3] = a[0]&b[0], a[1]&b[1], a[2]&b[2], a[3]&b[3]
+			continue
+		case dupAdd:
+			slot(sp, 1).sum(slot(sp, 1), slot(sp, int(item.high)))
+			continue
+		case uint16(LT):
+			*slot(sp, 2) = U256{slot(sp, 1).less(slot(sp, 2))}
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(GT):
+			*slot(sp, 2) = U256{slot(sp, 2).less(slot(sp, 1))}
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SLT):
+			*slot(sp, 2) = flag((*uint256.Int)(slot(sp, 1)).Slt((*uint256.Int)(slot(sp, 2))))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SGT):
+			*slot(sp, 2) = flag((*uint256.Int)(slot(sp, 1)).Sgt((*uint256.Int)(slot(sp, 2))))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(EQ):
+			*slot(sp, 2) = flag(slot(sp, 1).equal(slot(sp, 2)))
+			sp = unsafe.Add(sp, -32)
 			continue
 		case uint16(ISZERO):
-			v := st.peek()
-			if v.IsZero() {
-				v.SetOne()
-			} else {
-				v.Clear()
-			}
+			*slot(sp, 1) = flag(slot(sp, 1).zero())
 			continue
 		case uint16(AND):
-			a := st.pop()
-			v := st.peek()
-			v.And(v, &a)
+			a, b := slot(sp, 1), slot(sp, 2)
+			b[0], b[1], b[2], b[3] = a[0]&b[0], a[1]&b[1], a[2]&b[2], a[3]&b[3]
+			sp = unsafe.Add(sp, -32)
 			continue
-		case literalOp:
-			st.push(&s.words[item.arg])
+		case uint16(OR):
+			a, b := slot(sp, 1), slot(sp, 2)
+			b[0], b[1], b[2], b[3] = a[0]|b[0], a[1]|b[1], a[2]|b[2], a[3]|b[3]
+			sp = unsafe.Add(sp, -32)
 			continue
-		case literalPair:
-			word := s.words[item.arg]
-			var top *uint256.Int
-			if OpCode(item.sub) != MLOAD {
-				top = st.peek()
+		case uint16(XOR):
+			a, b := slot(sp, 1), slot(sp, 2)
+			b[0], b[1], b[2], b[3] = a[0]^b[0], a[1]^b[1], a[2]^b[2], a[3]^b[3]
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(NOT):
+			a := slot(sp, 1)
+			a[0], a[1], a[2], a[3] = ^a[0], ^a[1], ^a[2], ^a[3]
+			continue
+		case uint16(BYTE):
+			(*uint256.Int)(slot(sp, 2)).Byte((*uint256.Int)(slot(sp, 1)))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SHL):
+			a, b := slot(sp, 1), (*uint256.Int)(slot(sp, 2))
+			if a[1]|a[2]|a[3] == 0 && a[0] < 256 {
+				b.Lsh(b, uint(a[0]))
+			} else {
+				b.Clear()
 			}
-			switch OpCode(item.sub) {
-			case ADD:
-				*(*U256)(top) = U256(word).add(U256(*top))
-				continue
-			case SUB:
-				*(*U256)(top) = U256(word).sub(U256(*top))
-				continue
-			case MUL:
-				*(*U256)(top) = U256(word).mul(U256(*top))
-				continue
-			case AND:
-				top.And(top, &word)
-				continue
-			case SHL, SHR:
-				if !word.LtUint64(256) {
-					top.Clear()
-				} else if OpCode(item.sub) == SHL {
-					top.Lsh(top, uint(word[0]))
-				} else {
-					top.Rsh(top, uint(word[0]))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SHR):
+			a, b := slot(sp, 1), (*uint256.Int)(slot(sp, 2))
+			if a[1]|a[2]|a[3] == 0 && a[0] < 256 {
+				b.Rsh(b, uint(a[0]))
+			} else {
+				b.Clear()
+			}
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(SAR):
+			a, b := slot(sp, 1), (*uint256.Int)(slot(sp, 2))
+			if a[1]|a[2]|a[3] == 0 && a[0] < 256 {
+				b.SRsh(b, uint(a[0]))
+			} else if b.Sign() >= 0 {
+				b.Clear()
+			} else {
+				b.SetAllOne()
+			}
+			sp = unsafe.Add(sp, -32)
+			continue
+		case shlK:
+			a := (*uint256.Int)(slot(sp, 1))
+			a.Lsh(a, uint(item.arg))
+			continue
+		case shrK:
+			a := (*uint256.Int)(slot(sp, 1))
+			a.Rsh(a, uint(item.arg))
+			continue
+		case sarK:
+			a := (*uint256.Int)(slot(sp, 1))
+			a.SRsh(a, uint(item.arg))
+			continue
+		case uint16(MLOAD):
+			a := slot(sp, 1)
+			if have := uint64(len(mem.store)); a[1]|a[2]|a[3] != 0 || a[0] >= have || have-a[0] < 32 {
+				if a[1]|a[2]|a[3] != 0 {
+					return nil, ErrGasUintOverflow
 				}
+				if gas, err = mem.expand(a[0], 32, gas); err != nil {
+					return nil, err
+				}
+			}
+			a.loadWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0]))
+			continue
+		case mloadK:
+			if uint64(item.arg)+32 > uint64(len(mem.store)) {
+				if gas, err = mem.expand(uint64(item.arg), 32, gas); err != nil {
+					return nil, err
+				}
+			}
+			(*U256)(sp).loadWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), item.arg))
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(MSTORE):
+			a := slot(sp, 1)
+			if have := uint64(len(mem.store)); a[1]|a[2]|a[3] != 0 || a[0] >= have || have-a[0] < 32 {
+				if a[1]|a[2]|a[3] != 0 {
+					return nil, ErrGasUintOverflow
+				}
+				if gas, err = mem.expand(a[0], 32, gas); err != nil {
+					return nil, err
+				}
+			}
+			slot(sp, 2).storeWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0]))
+			sp = unsafe.Add(sp, -64)
+			continue
+		case mstoreK:
+			if uint64(item.arg)+32 > uint64(len(mem.store)) {
+				if gas, err = mem.expand(uint64(item.arg), 32, gas); err != nil {
+					return nil, err
+				}
+			}
+			slot(sp, 1).storeWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), item.arg))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case dupMstore:
+			a := slot(sp, int(item.high))
+			if have := uint64(len(mem.store)); a[1]|a[2]|a[3] != 0 || a[0] >= have || have-a[0] < 32 {
+				if a[1]|a[2]|a[3] != 0 {
+					return nil, ErrGasUintOverflow
+				}
+				if gas, err = mem.expand(a[0], 32, gas); err != nil {
+					return nil, err
+				}
+			}
+			slot(sp, 1).storeWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0]))
+			sp = unsafe.Add(sp, -32)
+			continue
+		case uint16(MSTORE8):
+			a := slot(sp, 1)
+			if a[1]|a[2]|a[3] != 0 || a[0] >= uint64(len(mem.store)) {
+				if a[1]|a[2]|a[3] != 0 {
+					return nil, ErrGasUintOverflow
+				}
+				if gas, err = mem.expand(a[0], 1, gas); err != nil {
+					return nil, err
+				}
+			}
+			*(*byte)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0])) = byte(slot(sp, 2)[0])
+			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(MSIZE):
+			*(*U256)(sp) = U256{uint64(len(mem.store))}
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(GAS):
+			*(*U256)(sp) = U256{gas}
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(CALLDATASIZE):
+			*(*U256)(sp) = U256{uint64(len(c.Input))}
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(RETURNDATASIZE):
+			*(*U256)(sp) = U256{uint64(len(evm.returnData))}
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(CALLDATALOAD):
+			a := slot(sp, 1)
+			if have := uint64(len(c.Input)); a[1]|a[2]|a[3] == 0 && a[0] < have && have-a[0] >= 32 {
+				a.loadWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(c.Input)), a[0]))
+			} else if a[1]|a[2]|a[3] == 0 {
+				(*uint256.Int)(a).SetBytes(getData(c.Input, a[0], 32))
+			} else {
+				*a = U256{}
+			}
+			continue
+		case uint16(CALLVALUE):
+			*(*U256)(sp) = U256(*c.value)
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(CALLER):
+			(*U256)(sp).setAddress((*[20]byte)(&c.caller))
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(ADDRESS):
+			(*U256)(sp).setAddress((*[20]byte)(&c.address))
+			sp = unsafe.Add(sp, 32)
+			continue
+		case uint16(SLOAD):
+			if flat == nil {
+				break
+			}
+			a := (*uint256.Int)(slot(sp, 1))
+			key := common.Hash(a.Bytes32())
+			value, cold := flat.load(&c.address, &key, lists)
+			if lists {
+				cost := params.WarmStorageReadCostEIP2929
+				if cold {
+					cost = params.ColdSloadCostEIP2929
+				}
+				if gas < cost {
+					return nil, ErrOutOfGas
+				}
+				gas -= cost
+			}
+			slot(sp, 1).loadWord(unsafe.Pointer(&value))
+			continue
+		case uint16(TLOAD):
+			if flat == nil {
+				break
+			}
+			a := (*uint256.Int)(slot(sp, 1))
+			value := flat.GetTransientState(c.address, a.Bytes32())
+			slot(sp, 1).loadWord(unsafe.Pointer(&value))
+			continue
+		case uint16(TSTORE):
+			if flat == nil {
+				break
+			}
+			if evm.readOnly {
+				return nil, ErrWriteProtection
+			}
+			flat.SetTransientState(c.address, (*uint256.Int)(slot(sp, 1)).Bytes32(), (*uint256.Int)(slot(sp, 2)).Bytes32())
+			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(JUMPI):
+			sp = unsafe.Add(sp, -64)
+			if (*U256)(sp).zero() {
 				continue
 			}
-			st.push(&word)
-			item.op = item.sub
-		case staticBranch, compareBranch:
-			if evm.Cancelled() {
-				return nil, nil
+			dest = (*U256)(unsafe.Add(sp, 32))
+			goto jump
+		case uint16(JUMP):
+			sp = unsafe.Add(sp, -32)
+			dest = (*U256)(sp)
+			goto jump
+		case jumpOp:
+			goto branch
+		case jumpiOp:
+			sp = unsafe.Add(sp, -32)
+			if (*U256)(sp).zero() {
+				continue
 			}
-			take := true
-			if item.op == compareBranch {
-				a := st.pop()
-				switch OpCode(item.sub) {
-				case ISZERO:
-					take = a.IsZero()
-				case EQ:
-					b := st.pop()
-					take = a == b
-				case LT:
-					b := st.pop()
-					take = a.Lt(&b)
-				case GT:
-					b := st.pop()
-					take = a.Gt(&b)
-				}
-			} else if OpCode(item.sub) == JUMPI {
-				v := st.pop()
-				take = !v.IsZero()
+			goto branch
+		case zeroJumpi:
+			sp = unsafe.Add(sp, -32)
+			taken = (*U256)(sp).zero()
+			goto compare
+		case ltJumpi:
+			taken = slot(sp, 1).less(slot(sp, 2)) != 0
+			sp = unsafe.Add(sp, -64)
+			goto compare
+		case gtJumpi:
+			taken = slot(sp, 2).less(slot(sp, 1)) != 0
+			sp = unsafe.Add(sp, -64)
+			goto compare
+		case sltJumpi:
+			taken = (*uint256.Int)(slot(sp, 1)).Slt((*uint256.Int)(slot(sp, 2)))
+			sp = unsafe.Add(sp, -64)
+			goto compare
+		case sgtJumpi:
+			taken = (*uint256.Int)(slot(sp, 1)).Sgt((*uint256.Int)(slot(sp, 2)))
+			sp = unsafe.Add(sp, -64)
+			goto compare
+		case eqJumpi:
+			taken = slot(sp, 1).equal(slot(sp, 2))
+			sp = unsafe.Add(sp, -64)
+			goto compare
+		case dupJumpi:
+			// sub is 1 when an ISZERO precedes the branch.
+			if slot(sp, int(item.high)).zero() != (item.sub != 0) {
+				continue
 			}
-			if take {
-				if item.arg == 0 {
-					return nil, ErrInvalidJump
-				}
-				ip = int(item.arg) - 1
+			goto branch
+		case linkOp:
+			if item.arg == 0 {
+				at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
+				n = s.entry(int(item.pc))
+				s.items[at].arg = uint32(n + 1)
+				goto moved
 			}
+			next = unsafe.Add(items, uintptr(item.arg-1)*16)
 			continue
-		case mask160:
-			v := st.peek()
-			v[3] = 0
-			v[2] &= 0xffffffff
-			continue
-		case dupAddLoad:
-			a := U256(*st.Back(int(item.sub)))
-			v := (*U256)(st.peek())
-			*v = a.add(*v)
-			item.op = uint16(MLOAD)
-		case loadShiftSigned:
-			if _, err := evm.executeOp(f, MLOAD); err != nil {
-				return nil, err
-			}
-			shift := s.words[item.arg]
-			n := uint(255)
-			if shift.LtUint64(256) {
-				n = uint(shift[0])
-			}
-			v := st.peek()
-			v.SRsh(v, n)
-			continue
-		case dupStore:
-			st.dup(2)
-			item.op = uint16(MSTORE)
-		case swapPop:
-			a := st.pop()
-			*st.peek() = a
-			continue
+		case invalidOp:
+			return nil, &ErrInvalidOpCode{opcode: OpCode(item.arg)}
+		case uint16(STOP):
+			c.Gas = gas
+			return nil, nil
 		}
-		op := OpCode(item.op)
-		if op >= DUP1 && op <= DUP16 {
-			st.dup(int(op-DUP1) + 1)
-			continue
-		}
-		if op >= SWAP1 && op <= SWAP16 {
-			i := st.len() - 1
-			j := i - int(op-SWAP1) - 1
-			st.data[i], st.data[j] = st.data[j], st.data[i]
-			continue
-		}
-		f.pc = uint64(item.pc)
-		result, err := evm.executeOp(f, op)
-		if err == errStopToken {
-			return result, nil
-		}
+		// Every other opcode runs through its table entry.
+		op = OpCode(item.op)
+		at = int(uintptr(next)-uintptr(items)) >> 4
+		st.data, c.Gas = f.words[:int(uintptr(sp)-uintptr(base))>>5], gas
+		res, err = evm.executeOp(f, op)
 		if err != nil {
-			return result, err
+			if err == errStopToken {
+				err = nil
+			}
+			return res, err
 		}
-		if (op == JUMP || op == JUMPI) && f.pc != uint64(item.pc) {
-			ip = int(s.labels[f.pc+1]) - 1
+		sp, gas = unsafe.Add(base, len(st.data)*32), c.Gas
+		// A nested frame may have compiled more of this schedule.
+		items, words = unsafe.Pointer(unsafe.SliceData(s.items)), unsafe.Pointer(unsafe.SliceData(s.words))
+		next = unsafe.Add(items, at*16)
+		continue
+	compare:
+		// sub is 1 when an ISZERO between comparison and branch inverts it.
+		if taken == (item.sub != 0) {
+			continue
 		}
+	branch:
+		if evm.abort.Load() {
+			c.Gas = gas
+			return nil, nil
+		}
+		if item.arg != 0 {
+			next = unsafe.Add(items, uintptr(item.arg-1)*16)
+			continue
+		}
+		at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
+		if n = s.target(uint64(item.pc)); n < 0 {
+			return nil, ErrInvalidJump
+		}
+		s.items[at].arg = uint32(n + 1)
+		goto moved
+	jump:
+		if evm.abort.Load() {
+			c.Gas = gas
+			return nil, nil
+		}
+		if dest[1]|dest[2]|dest[3] != 0 {
+			return nil, ErrInvalidJump
+		}
+		if dest[0] < size {
+			if l := *(*uint32)(unsafe.Add(labels, dest[0]*4)); l >= jumpdestLabel {
+				next = unsafe.Add(items, uintptr(l-jumpdestLabel-1)*16)
+				continue
+			}
+		}
+		if n = s.target(dest[0]); n < 0 {
+			return nil, ErrInvalidJump
+		}
+	moved:
+		// Compilation may have reallocated the schedule.
+		items, words = unsafe.Pointer(unsafe.SliceData(s.items)), unsafe.Pointer(unsafe.SliceData(s.words))
+		next = unsafe.Add(items, n*16)
 	}
 }
 func (evm *EVM) executeOp(f *frameSlab, op OpCode) ([]byte, error) {

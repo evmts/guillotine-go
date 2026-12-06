@@ -98,17 +98,6 @@ func (ctx *ScopeContext) ContractCode() []byte {
 // considered a revert-and-consume-all-gas operation except for
 // ErrExecutionReverted which means revert-and-keep-gas-left.
 func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte, err error) {
-	// Increment the call depth which is restricted to 1024
-	evm.depth++
-	defer func() { evm.depth-- }()
-
-	// Make sure the readOnly is only set if we aren't in readOnly yet.
-	// This also makes sure that the readOnly flag isn't removed for child calls.
-	if readOnly && !evm.readOnly {
-		evm.readOnly = true
-		defer func() { evm.readOnly = false }()
-	}
-
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil
@@ -118,12 +107,32 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		return nil, nil
 	}
 
+	// Increment the call depth which is restricted to 1024
+	evm.depth++
+	// Make sure the readOnly is only set if we aren't in readOnly yet.
+	// This also makes sure that the readOnly flag isn't removed for child calls.
+	protect := readOnly && !evm.readOnly
+	if protect {
+		evm.readOnly = true
+	}
 	slab := evm.frame(contract)
-	defer func() { slab.scope.Contract = nil }()
 	contract.Input = input
 	if evm.Config.Tracer == nil && !evm.chainRules.IsEIP4762 && len(evm.Config.ExtraEips) == 0 {
-		return evm.runFast(slab)
+		ret, err = evm.runFast(slab)
+		slab.scope.Contract = nil
+		if protect {
+			evm.readOnly = false
+		}
+		evm.depth--
+		return ret, err
 	}
+	defer func() {
+		slab.scope.Contract = nil
+		if protect {
+			evm.readOnly = false
+		}
+		evm.depth--
+	}()
 
 	var (
 		op          OpCode     // current opcode

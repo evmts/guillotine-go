@@ -44,6 +44,9 @@ type Contract struct {
 
 	Gas   uint64
 	value *uint256.Int
+	// endowment holds the value a CALL or CALLCODE from this frame sends, so
+	// that the callee can point at it without a heap allocation.
+	endowment uint256.Int
 }
 
 // NewContract returns a new contract environment for the execution of EVM.
@@ -68,10 +71,7 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	if OpCode(c.Code[udest]) != JUMPDEST {
 		return false
 	}
-	if c.schedule != nil {
-		return c.schedule.labels[udest] != 0
-	}
-	if c.lastJump == udest+1 {
+	if c.lastJump == udest+1 || c.schedule != nil && c.schedule.labels[udest] != 0 {
 		return true
 	}
 	if !instructionBoundary(c.Code, int(udest)) {

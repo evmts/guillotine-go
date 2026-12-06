@@ -120,6 +120,13 @@ func (s *simulation) machine() *vm.EVM {
 	return e
 }
 
+
+// release recycles the frame slabs and the flat state tables of a machine.
+func release(e *vm.EVM) {
+	e.Release()
+	e.StateDB.(*vm.FlatState).Release()
+}
+
 type result struct {
 	success bool
 	gas     uint64
@@ -204,7 +211,7 @@ func run() (err error) {
 	}
 	defer func() { err = errors.Join(err, closeDB()) }()
 	machine := s.machine()
-	defer func() { machine.Release() }()
+	defer func() { release(machine) }()
 	ref := s.call(machine)
 	if !ref.success {
 		return json.NewEncoder(os.Stdout).Encode(failure{
@@ -216,7 +223,7 @@ func run() (err error) {
 	var total int64
 	for i := -*warm; i < *high; i++ {
 		if *mode == "cold" {
-			machine.Release()
+			release(machine)
 		}
 		start := time.Now()
 		if *mode == "cold" {

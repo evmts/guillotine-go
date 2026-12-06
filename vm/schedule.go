@@ -19,7 +19,12 @@ const (
 type CodeCache struct {
 	first     codeKey
 	firstHeat heatEntry
+	recent    [8]recentHeat
 	entries   map[codeKey]*heatEntry
+}
+type recentHeat struct {
+	key   codeKey
+	entry *heatEntry
 }
 type codeKey struct {
 	hash  common.Hash
@@ -30,30 +35,360 @@ type heatEntry struct {
 	plan             *schedule
 }
 
+// Promotion thresholds. Compilation is lazy, so its cost follows the code
+// that runs and not the size of the contract.
 const (
-	blockOp uint16 = 256 + iota
-	literalOp
-	literalPair
-	staticBranch
-	compareBranch
-	dupStore
-	swapPop
-	mask160
-	dupAddLoad
-	loadShiftSigned
+	hotCalls = 2
+	hotEdges = 2
 )
+
+// Items above the opcode range. A K suffix marks a constant operand folded
+// into the item: a table index in arg, or the value itself where noted.
+const (
+	blockOp    uint16 = 256 + iota // gas and stack guard for one basic block
+	smallOp                        // push arg
+	wordOp                         // push words[arg]
+	invalidOp                      // opcode arg is undefined in this fork
+	linkOp                         // continue at item arg-1, compiling pc first when arg is zero
+	jumpOp                         // static JUMP
+	jumpiOp                        // static JUMPI
+	zeroJumpi                      // ISZERO, PUSH, JUMPI
+	ltJumpi                        // LT, PUSH, JUMPI
+	gtJumpi                        // GT, PUSH, JUMPI
+	sltJumpi                       // SLT, PUSH, JUMPI
+	sgtJumpi                       // SGT, PUSH, JUMPI
+	eqJumpi                        // EQ, PUSH, JUMPI
+	dupJumpi                       // DUPn, [ISZERO,] PUSH, JUMPI
+	addK                           // PUSH, [SWAP1,] ADD
+	subK                           // PUSH, SWAP1, SUB
+	rsubK                          // PUSH, SUB
+	mulK                           // PUSH, [SWAP1,] MUL
+	divK                           // PUSH, SWAP1, DIV
+	andK                           // PUSH, [SWAP1,] AND
+	shlK                           // PUSH, SHL with the shift in arg
+	shrK                           // PUSH, SHR with the shift in arg
+	sarK                           // PUSH, SAR with the shift in arg
+	mloadK                         // PUSH, MLOAD with the offset in arg
+	mstoreK                        // PUSH, MSTORE with the offset in arg
+	dupAdd                         // DUPn, ADD
+	dupMstore                      // DUPn, MSTORE
+	swapPop                        // SWAPn, POP
+)
+
+// Static branches keep the target byte offset in pc and resolve it to an
+// item index in arg on first use. A constant too large for the field can
+// never be a valid destination.
+const noTarget = ^uint32(0)
+
+// The high bit of a label marks a JUMPDEST. The rest is one plus the item
+// index of the block header compiled for that byte offset.
+const jumpdestLabel = 1 << 31
 
 type DispatchItem struct {
 	pc, arg   uint32
 	op, sub   uint16
 	low, high int16
 }
+
+// A schedule compiles lazily. It starts empty; execution compiles the
+// straight-line region behind each entry point and jump destination it
+// reaches. Compiled items never move in the item numbering, though the
+// backing arrays may be reallocated by a later compilation.
 type schedule struct {
+	code   []byte
+	table  *JumpTable
 	items  []DispatchItem
-	words  []uint256.Int
-	labels []uint32 // JUMPDEST byte offset to block item index plus one
+	words  []U256
+	labels []uint32
+	ops    []pending
 }
 
+// pending is one decoded opcode awaiting fusion.
+type pending struct {
+	op      OpCode
+	literal bool
+	invalid bool
+	value   U256
+}
+
+func newSchedule(code []byte, table *JumpTable) *schedule {
+	return &schedule{code: code, table: table, labels: make([]uint32, len(code)+1)}
+}
+
+// entry returns the item index for a known instruction boundary.
+func (s *schedule) entry(pc int) int {
+	if l := s.labels[pc]; l != 0 {
+		return int(l&^jumpdestLabel) - 1
+	}
+	return s.compile(pc)
+}
+
+// target returns the item index for a jump destination, or -1.
+func (s *schedule) target(dest uint64) int {
+	if dest >= uint64(len(s.code)) || OpCode(s.code[dest]) != JUMPDEST {
+		return -1
+	}
+	if l := s.labels[dest]; l != 0 {
+		return int(l&^jumpdestLabel) - 1
+	}
+	if !instructionBoundary(s.code, int(dest)) {
+		return -1
+	}
+	return s.compile(int(dest))
+}
+
+// compile emits consecutive blocks from an uncompiled instruction boundary
+// until control cannot fall through, reaches compiled code, or the region
+// is long enough to defer the rest.
+func (s *schedule) compile(pc int) int {
+	first := len(s.items)
+	for limit := first + 384; ; {
+		if l := s.labels[pc]; l != 0 {
+			s.items = append(s.items, DispatchItem{op: linkOp, arg: l &^ jumpdestLabel})
+			break
+		}
+		if pc == len(s.code) {
+			s.labels[pc] = uint32(len(s.items) + 1)
+			s.items = append(s.items, DispatchItem{op: uint16(STOP)})
+			break
+		}
+		if len(s.items) >= limit {
+			s.items = append(s.items, DispatchItem{op: linkOp, pc: uint32(pc)})
+			break
+		}
+		var falls bool
+		if pc, falls = s.block(pc); !falls {
+			break
+		}
+	}
+	return first
+}
+
+// inBlock reports whether a dynamically priced opcode may sit inside a gas
+// block: its price must not depend on the gas left, because the block guard
+// has already charged the constant gas of the opcodes that follow it.
+func inBlock(op OpCode) bool {
+	switch op {
+	case MLOAD, MSTORE, MSTORE8, KECCAK256, SLOAD, MCOPY, CALLDATACOPY, CODECOPY, RETURNDATACOPY, LOG0, LOG1, LOG2, LOG3, LOG4:
+		return true
+	}
+	return false
+}
+
+// block compiles the basic block at pc. It returns the offset after the
+// block and whether control can fall through to it.
+func (s *schedule) block(pc int) (int, bool) {
+	code, table := s.code, s.table
+	head := len(s.items)
+	label := uint32(head + 1)
+	if OpCode(code[pc]) == JUMPDEST {
+		label |= jumpdestLabel
+	}
+	s.labels[pc] = label
+	s.items = append(s.items, DispatchItem{op: blockOp, pc: uint32(pc)})
+	ops := s.ops[:0]
+	low, high, delta, gas := 0, 1024, 0, uint64(0)
+	falls := true
+	for {
+		op := OpCode(code[pc])
+		spec := table[op]
+		low = max(low, spec.minStack-delta)
+		high = min(high, spec.maxStack-delta)
+		delta += 1024 - spec.maxStack
+		gas += spec.constantGas
+		n := pushSize(op)
+		p := pending{op: op, invalid: spec.undefined}
+		switch {
+		case spec.undefined:
+		case n > 0:
+			p.literal, p.value = true, U256(immediate(code, pc, n))
+		case op == PUSH0:
+			p.literal = true
+		case op == PC:
+			p.literal, p.value = true, U256{uint64(pc)}
+		}
+		if op != JUMPDEST || spec.undefined {
+			ops = append(ops, p)
+		}
+		pc = min(pc+1+n, len(code))
+		if spec.undefined || op == JUMP || op == STOP || op == RETURN || op == REVERT || op == SELFDESTRUCT {
+			falls = false
+			break
+		}
+		if pc == len(code) || OpCode(code[pc]) == JUMPDEST || op == JUMPI || op == GAS || op >= CREATE || spec.dynamicGas != nil && !inBlock(op) || len(ops) >= 128 {
+			break
+		}
+	}
+	s.items[head].low, s.items[head].high, s.items[head].arg = int16(low), int16(high), uint32(gas)
+	s.fuse(ops)
+	s.ops = ops
+	return pc, falls
+}
+func (s *schedule) word(v U256) uint32 {
+	s.words = append(s.words, v)
+	return uint32(len(s.words) - 1)
+}
+func (s *schedule) emit(op uint16, arg uint32) *DispatchItem {
+	s.items = append(s.items, DispatchItem{op: op, arg: arg})
+	return &s.items[len(s.items)-1]
+}
+
+// branch emits a static branch to the constant destination v.
+func (s *schedule) branch(op uint16, v U256) *DispatchItem {
+	it := s.emit(op, 0)
+	it.pc = noTarget
+	if v[1]|v[2]|v[3] == 0 && v[0] < uint64(noTarget) {
+		it.pc = uint32(v[0])
+	}
+	return it
+}
+
+func map2(c bool, a, b uint16) uint16 {
+	if c {
+		return a
+	}
+	return b
+}
+func compareBranch(op OpCode) uint16 {
+	switch op {
+	case LT:
+		return ltJumpi
+	case GT:
+		return gtJumpi
+	case SLT:
+		return sltJumpi
+	case SGT:
+		return sgtJumpi
+	case EQ:
+		return eqJumpi
+	}
+	return zeroJumpi
+}
+
+// fuse emits the items of one block, folding constants and common
+// sequences. The longest pattern at each position wins.
+func (s *schedule) fuse(ops []pending) {
+	at := func(i int) OpCode {
+		if i < len(ops) && !ops[i].invalid {
+			return ops[i].op
+		}
+		return INVALID
+	}
+	// literalJumpi reports a PUSH, JUMPI pair at i.
+	literalJumpi := func(i int) bool { return i+1 < len(ops) && ops[i].literal && at(i+1) == JUMPI }
+	for i := 0; i < len(ops); {
+		p := &ops[i]
+		op := p.op
+		switch {
+		case p.invalid:
+			s.emit(invalidOp, uint32(op))
+			i++
+		case p.literal:
+			v := p.value
+			small := v[1]|v[2]|v[3] == 0 && v[0] <= 0xffffffff
+			next, fused, arg := at(i+1), uint16(0), uint32(0)
+			if next == SWAP1 {
+				switch at(i + 2) {
+				case ADD:
+					fused = addK
+				case SUB:
+					fused = subK
+				case MUL:
+					fused = mulK
+				case DIV:
+					fused = divK
+				case AND:
+					fused = andK
+				}
+				if fused != 0 {
+					s.emit(fused, s.word(v))
+					i += 3
+					continue
+				}
+			}
+			switch next {
+			case JUMP, JUMPI:
+				s.branch(map2(next == JUMP, jumpOp, jumpiOp), v)
+				i += 2
+				continue
+			case ADD:
+				fused = addK
+			case SUB:
+				fused = rsubK
+			case MUL:
+				fused = mulK
+			case AND:
+				fused = andK
+			case SHL, SHR, SAR:
+				if small && v[0] < 256 {
+					fused, arg = shlK+uint16(next-SHL), uint32(v[0])
+				}
+			case MLOAD:
+				if small {
+					fused, arg = mloadK, uint32(v[0])
+				}
+			case MSTORE:
+				if small {
+					fused, arg = mstoreK, uint32(v[0])
+				}
+			}
+			switch {
+			case fused == 0 && small:
+				s.emit(smallOp, uint32(v[0]))
+				i++
+			case fused == 0:
+				s.emit(wordOp, s.word(v))
+				i++
+			case fused >= shlK && fused <= mstoreK:
+				s.emit(fused, arg)
+				i += 2
+			default:
+				s.emit(fused, s.word(v))
+				i += 2
+			}
+		case op == ISZERO || op == LT || op == GT || op == SLT || op == SGT || op == EQ:
+			// An ISZERO between the comparison and the branch inverts it.
+			j, invert := i+1, uint16(0)
+			if at(j) == ISZERO && literalJumpi(j+1) {
+				j, invert = j+1, 1
+			}
+			if !literalJumpi(j) {
+				s.emit(uint16(op), 0)
+				i++
+				continue
+			}
+			s.branch(compareBranch(op), ops[j].value).sub = invert
+			i = j + 2
+		case op >= DUP1 && op <= DUP16:
+			n := int16(op-DUP1) + 1
+			j, zero := i+1, uint16(0)
+			if at(j) == ISZERO && literalJumpi(j+1) {
+				j, zero = j+1, 1
+			}
+			switch {
+			case literalJumpi(j):
+				it := s.branch(dupJumpi, ops[j].value)
+				it.sub, it.high = zero, n
+				i = j + 2
+			case at(i+1) == ADD:
+				s.emit(dupAdd, 0).high = n
+				i += 2
+			case at(i+1) == MSTORE:
+				s.emit(dupMstore, 0).high = n
+				i += 2
+			default:
+				s.emit(uint16(op), 0)
+				i++
+			}
+		case op >= SWAP1 && op <= SWAP16 && at(i+1) == POP:
+			s.emit(swapPop, 0).high = int16(op-SWAP1) + 1
+			i += 2
+		default:
+			s.emit(uint16(op), 0)
+			i++
+		}
+	}
+}
 func pushSize(op OpCode) int {
 	if op >= PUSH1 && op <= PUSH32 {
 		return int(op-PUSH1) + 1
@@ -89,101 +424,4 @@ func immediate(code []byte, pc, n int) (v uint256.Int) {
 		v.Lsh(&v, uint(8*missing))
 	}
 	return
-}
-func isPair(op OpCode) bool {
-	switch op {
-	case ADD, SUB, MUL, AND, SHL, SHR, MLOAD, MSTORE:
-		return true
-	}
-	return false
-}
-func compile(code []byte, table *JumpTable) *schedule {
-	s := &schedule{labels: make([]uint32, len(code)), items: make([]DispatchItem, 0, len(code)/3+2), words: make([]uint256.Int, 0, len(code)/8)}
-	var branches []int
-	for pc := 0; pc < len(code); {
-		start := len(s.items)
-		s.items = append(s.items, DispatchItem{op: blockOp, pc: uint32(pc), high: 1024})
-		if OpCode(code[pc]) == JUMPDEST {
-			s.labels[pc] = uint32(start + 1)
-		}
-		delta := 0
-		for {
-			op := OpCode(code[pc])
-			spec := table[op]
-			item := DispatchItem{op: uint16(op), pc: uint32(pc)}
-			b := &s.items[start]
-			b.low = max(b.low, int16(spec.minStack-delta))
-			b.high = min(b.high, int16(spec.maxStack-delta))
-			b.arg += uint32(spec.constantGas)
-			delta += 1024 - spec.maxStack
-			n := pushSize(op)
-			items := len(s.items)
-			prev := items - 1
-			if n > 0 || op == PUSH0 && !spec.undefined {
-				item.op = literalOp
-				item.arg = uint32(len(s.words))
-				s.words = append(s.words, immediate(code, pc, n))
-				s.items = append(s.items, item)
-			} else if !spec.undefined && prev > start && s.items[prev].op == literalOp && (op == JUMP || op == JUMPI) {
-				jump := &s.items[prev]
-				jump.op = staticBranch
-				jump.sub = uint16(op)
-				if op == JUMPI && prev-1 > start {
-					cond := s.items[prev-1].op
-					if cond == uint16(ISZERO) || cond == uint16(LT) || cond == uint16(GT) || cond == uint16(EQ) {
-						jump.op = compareBranch
-						jump.sub = cond
-						s.items[prev-1] = *jump
-						s.items = s.items[:prev]
-						prev--
-					}
-				}
-				branches = append(branches, prev)
-			} else if op == MLOAD && prev-1 > start && s.items[prev].op == uint16(ADD) && s.items[prev-1].op >= uint16(DUP1) && s.items[prev-1].op <= uint16(DUP16) {
-				dup := &s.items[prev-1]
-				dup.sub = dup.op - uint16(DUP1)
-				dup.op = dupAddLoad
-				s.items = s.items[:prev]
-			} else if op == SAR && !spec.undefined && prev-1 > start && s.items[prev].op == literalOp && s.items[prev-1].op == uint16(MLOAD) {
-				s.items[prev-1].op = loadShiftSigned
-				s.items[prev-1].arg = s.items[prev].arg
-				s.items = s.items[:prev]
-			} else if op == AND && prev > start && s.items[prev].op == literalOp && s.words[s.items[prev].arg] == (uint256.Int{^uint64(0), ^uint64(0), 0xffffffff, 0}) {
-				s.items[prev].op = mask160
-			} else if !spec.undefined && prev > start && s.items[prev].op == literalOp && isPair(op) {
-				s.items[prev].op = literalPair
-				s.items[prev].sub = uint16(op)
-			} else if op == MSTORE && prev > start && s.items[prev].op == uint16(DUP2) {
-				s.items[prev].op = dupStore
-			} else if op == POP && prev > start && s.items[prev].op == uint16(SWAP1) {
-				s.items[prev].op = swapPop
-			} else {
-				s.items = append(s.items, item)
-			}
-			pc += 1 + n
-			if op == MLOAD {
-				if pc >= len(code) {
-					break
-				}
-				size := pushSize(OpCode(code[pc]))
-				end := pc + 1 + size
-				if size == 0 || end >= len(code) || OpCode(code[end]) != SAR || table[SAR].undefined {
-					break
-				}
-			}
-			if pc >= len(code) || OpCode(code[pc]) == JUMPDEST || spec.undefined || (spec.dynamicGas != nil && op != MLOAD) || op == JUMP || op == JUMPI || op == GAS || op == STOP || op >= CREATE || len(s.items)-start >= 128 {
-				break
-			}
-		}
-	}
-	for _, i := range branches {
-		item := &s.items[i]
-		target, overflow := s.words[item.arg].Uint64WithOverflow()
-		item.arg = 0
-		if !overflow && target < uint64(len(s.labels)) {
-			item.arg = s.labels[target]
-		}
-	}
-	s.items = append(s.items, DispatchItem{op: uint16(STOP), pc: uint32(len(code))})
-	return s
 }

@@ -753,7 +753,8 @@ func opCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if !value.IsZero() {
 		gas += params.CallStipend
 	}
-	ret, returnGas, err := evm.Call(scope.Contract.Address(), toAddr, args, gas, &value)
+	scope.Contract.endowment = value
+	ret, returnGas, err := evm.Call(scope.Contract.Address(), toAddr, args, gas, &scope.Contract.endowment)
 
 	if err != nil {
 		temp.Clear()
@@ -786,8 +787,8 @@ func opCallCode(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if !value.IsZero() {
 		gas += params.CallStipend
 	}
-
-	ret, returnGas, err := evm.CallCode(scope.Contract.Address(), toAddr, args, gas, &value)
+	scope.Contract.endowment = value
+	ret, returnGas, err := evm.CallCode(scope.Contract.Address(), toAddr, args, gas, &scope.Contract.endowment)
 	if err != nil {
 		temp.Clear()
 	} else {
@@ -862,16 +863,30 @@ func opStaticCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return ret, nil
 }
 
+// output copies a frame's return data out of its memory. A nested message
+// call returns into a buffer its frame slab owns: the caller copies what it
+// wants and keeps the rest only until its next call. The outermost frame,
+// deployments and traced runs hand their result to code that may retain it,
+// so they get a fresh slice.
+func (evm *EVM) output(scope *ScopeContext, offset, size uint64) []byte {
+	if evm.depth <= 1 || scope.Contract.IsDeployment || evm.Config.Tracer != nil || size == 0 {
+		return scope.Memory.GetCopy(offset, size)
+	}
+	m := scope.Memory
+	m.out = append(m.out[:0], m.store[offset:offset+size]...)
+	return m.out
+}
+
 func opReturn(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	offset, size := scope.Stack.pop(), scope.Stack.pop()
-	ret := scope.Memory.GetCopy(offset.Uint64(), size.Uint64())
+	ret := evm.output(scope, offset.Uint64(), size.Uint64())
 
 	return ret, errStopToken
 }
 
 func opRevert(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	offset, size := scope.Stack.pop(), scope.Stack.pop()
-	ret := scope.Memory.GetCopy(offset.Uint64(), size.Uint64())
+	ret := evm.output(scope, offset.Uint64(), size.Uint64())
 
 	evm.returnData = ret
 	return ret, ErrExecutionReverted

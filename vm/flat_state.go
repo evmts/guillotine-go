@@ -1,21 +1,29 @@
 package vm
 
 import (
-	"hash/maphash"
+	"encoding/binary"
+	"math/bits"
+	"math/rand/v2"
 	"sort"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 // FlatState holds transaction-local storage values and warmth in dense,
 // pointer-free entries. Persistent writes reach the trie backend immediately.
 // A journal refers to dense indices, which survive rehashing.
+//
+// Every account and code mutation must go through the wrapper: it caches
+// contract code until a mutation or a rollback invalidates the cache.
 type FlatState struct {
 	StateDB
 	buffered    bool
-	seed        maphash.Seed
+	secret      [5]uint64
 	buckets     []uint32
 	entries     []slotEntry
 	undo        []slotUndo
@@ -23,6 +31,11 @@ type FlatState struct {
 	logs        []logRecord
 	logData     []byte
 	published   int
+	// One plus the index of the most recent address and slot entries.
+	lastAddress, lastSlot int
+	// Active precompiles below 0x200 are warm without a table entry.
+	precompiles [8]uint64
+	code        codeCache
 }
 type slotKey struct {
 	address     common.Address
@@ -50,7 +63,34 @@ type logRecord struct {
 	start, end int
 }
 
-func NewFlatState(db StateDB) *FlatState { return &FlatState{StateDB: db, seed: maphash.MakeSeed()} }
+// codeCache maps an address to its code, including the empty code of an
+// absent account, which the trie backend looks up again on every read.
+type codeCache struct {
+	buckets []uint32
+	entries []codeEntry
+	// A code mutation happened since the last transaction boundary, so a
+	// rollback may restore different code.
+	mutated bool
+}
+type codeEntry struct {
+	address common.Address
+	hashed  bool
+	hash    common.Hash
+	code    []byte
+}
+
+// flatBuffers recycles the tables of released states.
+var flatBuffers = sync.Pool{New: func() any { return new(FlatState) }}
+
+func NewFlatState(db StateDB) *FlatState {
+	s := flatBuffers.Get().(*FlatState)
+	s.StateDB = db
+	// Secret multipliers keep chosen storage keys from colliding.
+	for i := range s.secret {
+		s.secret[i] = rand.Uint64() | 1
+	}
+	return s
+}
 
 // NewBufferedState owns storage, warmth and transient slots for a transaction.
 // Use the wrapper for all VM operations. Finalise publishes surviving writes
@@ -59,6 +99,15 @@ func NewBufferedState(db StateDB) *FlatState {
 	s := NewFlatState(db)
 	s.buffered = true
 	return s
+}
+
+// Release recycles the tables. The state must not be used afterwards.
+func (s *FlatState) Release() {
+	s.reset()
+	s.dropCode()
+	*s = FlatState{buckets: s.buckets, entries: s.entries, undo: s.undo, checkpoints: s.checkpoints, logs: s.logs, logData: s.logData,
+		code: codeCache{buckets: s.code.buckets, entries: s.code.entries}}
+	flatBuffers.Put(s)
 }
 func (s *FlatState) flush() {
 	if !s.buffered {
@@ -83,28 +132,52 @@ func (s *FlatState) AddLog(log *types.Log) {
 	s.publishLogs()
 	s.StateDB.AddLog(log)
 }
-func (s *FlatState) bucket(k slotKey) int {
+func mix(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return hi ^ lo
+}
+func (s *FlatState) hash(k *slotKey) uint64 {
+	a, w := k.address[:], k.key[:]
+	tail := uint64(binary.LittleEndian.Uint32(a[16:]))
+	if k.addressOnly {
+		tail |= 1 << 32
+	}
+	h := mix(binary.LittleEndian.Uint64(a)^s.secret[0], binary.LittleEndian.Uint64(a[8:])^s.secret[1])
+	h = mix(h^binary.LittleEndian.Uint64(w), binary.LittleEndian.Uint64(w[8:])^s.secret[2])
+	h = mix(h^binary.LittleEndian.Uint64(w[16:]), binary.LittleEndian.Uint64(w[24:])^s.secret[3])
+	return mix(h^tail, s.secret[4])
+}
+func (s *FlatState) bucket(k *slotKey) int {
 	mask := len(s.buckets) - 1
-	i := int(maphash.Comparable(s.seed, k)) & mask
-	for s.buckets[i] != 0 && s.entries[s.buckets[i]-1].key != k {
+	i := int(s.hash(k)) & mask
+	for s.buckets[i] != 0 && s.entries[s.buckets[i]-1].key != *k {
 		i = (i + 1) & mask
 	}
 	return i
 }
-func (s *FlatState) index(k slotKey) int {
+func (s *FlatState) index(k *slotKey) int {
+	last := &s.lastSlot
+	if k.addressOnly {
+		last = &s.lastAddress
+	}
+	if i := *last - 1; i >= 0 && s.entries[i].key == *k {
+		return i
+	}
 	if len(s.entries)*2 >= len(s.buckets) {
-		s.buckets = make([]uint32, max(32, len(s.buckets)*2))
+		s.buckets = make([]uint32, max(64, len(s.buckets)*2))
 		for i := range s.entries {
-			s.buckets[s.bucket(s.entries[i].key)] = uint32(i + 1)
+			s.buckets[s.bucket(&s.entries[i].key)] = uint32(i + 1)
 		}
 	}
 	b := s.bucket(k)
-	if v := s.buckets[b]; v != 0 {
-		return int(v) - 1
+	i := int(s.buckets[b]) - 1
+	if i < 0 {
+		s.entries = append(s.entries, slotEntry{key: *k})
+		s.buckets[b] = uint32(len(s.entries))
+		i = len(s.entries) - 1
 	}
-	s.entries = append(s.entries, slotEntry{key: k})
-	s.buckets[b] = uint32(len(s.entries))
-	return len(s.entries) - 1
+	*last = i + 1
+	return i
 }
 func (s *FlatState) save(i int) {
 	if len(s.checkpoints) > 0 {
@@ -122,6 +195,9 @@ func (s *FlatState) RevertToSnapshot(id int) {
 		panic("unknown flat state snapshot")
 	}
 	s.StateDB.RevertToSnapshot(id)
+	if s.code.mutated {
+		s.dropCode()
+	}
 	mark := s.checkpoints[i]
 	s.logs = s.logs[:mark.logs]
 	s.logData = s.logData[:mark.data]
@@ -138,22 +214,28 @@ func (s *FlatState) reset() {
 	s.logs = s.logs[:0]
 	s.logData = s.logData[:0]
 	s.published = 0
-	clear(s.buckets)
+	if len(s.entries) != 0 {
+		clear(s.buckets)
+	}
 	s.entries = s.entries[:0]
 	s.undo = s.undo[:0]
 	s.checkpoints = s.checkpoints[:0]
+	s.lastAddress, s.lastSlot = 0, 0
 }
 func (s *FlatState) Finalise(deleteEmpty bool) {
 	s.flush()
 	s.publishLogs()
 	s.StateDB.Finalise(deleteEmpty)
 	s.reset()
+	s.settleCode()
 }
 func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, dest *common.Address, pre []common.Address, list types.AccessList) {
 	s.flush()
 	s.publishLogs()
+	s.precompiles = [8]uint64{}
 	if len(s.checkpoints) == 0 {
 		s.reset()
+		s.settleCode()
 	} else {
 		// An application may snapshot before validating the transaction.
 		// Keep the dense indices and journal its transaction boundary too.
@@ -173,7 +255,11 @@ func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, des
 		s.AddAddressToAccessList(*dest)
 	}
 	for _, a := range pre {
-		s.AddAddressToAccessList(a)
+		if n, ok := lowAddress(&a); ok {
+			s.precompiles[n>>6] |= 1 << (n & 63)
+		} else {
+			s.AddAddressToAccessList(a)
+		}
 	}
 	if r.IsShanghai {
 		s.AddAddressToAccessList(coinbase)
@@ -185,7 +271,18 @@ func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, des
 		}
 	}
 }
-func (s *FlatState) warm(k slotKey) {
+// lowAddress reports the value of an address below 0x200.
+func lowAddress(a *common.Address) (uint, bool) {
+	if binary.LittleEndian.Uint64(a[:])|binary.LittleEndian.Uint64(a[8:])|uint64(binary.LittleEndian.Uint16(a[16:])) != 0 || a[18] > 1 {
+		return 0, false
+	}
+	return uint(a[18])<<8 | uint(a[19]), true
+}
+func (s *FlatState) precompile(a *common.Address) bool {
+	n, ok := lowAddress(a)
+	return ok && s.precompiles[n>>6]>>(n&63)&1 != 0
+}
+func (s *FlatState) warm(k *slotKey) {
 	i := s.index(k)
 	if !s.entries[i].value.warm {
 		s.save(i)
@@ -193,34 +290,40 @@ func (s *FlatState) warm(k slotKey) {
 	}
 }
 func (s *FlatState) AddAddressToAccessList(a common.Address) {
-	s.warm(slotKey{address: a, addressOnly: true})
+	if s.precompile(&a) {
+		return
+	}
+	s.warm(&slotKey{address: a, addressOnly: true})
 }
 func (s *FlatState) AddSlotToAccessList(a common.Address, k common.Hash) {
 	s.AddAddressToAccessList(a)
-	s.warm(slotKey{address: a, key: k})
+	s.warm(&slotKey{address: a, key: k})
 }
 func (s *FlatState) AddressInAccessList(a common.Address) bool {
-	i := s.index(slotKey{address: a, addressOnly: true})
+	if s.precompile(&a) {
+		return true
+	}
+	i := s.index(&slotKey{address: a, addressOnly: true})
 	return s.entries[i].value.warm
 }
 func (s *FlatState) SlotInAccessList(a common.Address, k common.Hash) (bool, bool) {
 	warm := s.AddressInAccessList(a)
-	i := s.index(slotKey{address: a, key: k})
+	i := s.index(&slotKey{address: a, key: k})
 	return warm, s.entries[i].value.warm
 }
 func (s *FlatState) GetTransientState(a common.Address, k common.Hash) common.Hash {
-	i := s.index(slotKey{address: a, key: k})
+	i := s.index(&slotKey{address: a, key: k})
 	return s.entries[i].value.transient
 }
 func (s *FlatState) SetTransientState(a common.Address, k, v common.Hash) {
-	i := s.index(slotKey{address: a, key: k})
+	i := s.index(&slotKey{address: a, key: k})
 	if s.entries[i].value.transient != v {
 		s.save(i)
 		s.entries[i].value.transient = v
 	}
 }
 func (s *FlatState) storage(a common.Address, k common.Hash) int {
-	i := s.index(slotKey{address: a, key: k})
+	i := s.index(&slotKey{address: a, key: k})
 	v := &s.entries[i].value
 	if !v.loaded {
 		s.save(i)
@@ -228,6 +331,26 @@ func (s *FlatState) storage(a common.Address, k common.Hash) int {
 		v.loaded = true
 	}
 	return i
+}
+
+// load reads a slot for SLOAD with one table lookup and reports whether the
+// slot was cold. With access lists active it also warms the slot.
+func (s *FlatState) load(a *common.Address, k *common.Hash, lists bool) (common.Hash, bool) {
+	i := s.index(&slotKey{address: *a, key: *k})
+	cold := !s.entries[i].value.warm
+	if cold && lists {
+		s.AddAddressToAccessList(*a)
+	}
+	v := &s.entries[i].value
+	if !v.loaded || cold && lists {
+		s.save(i)
+		if !v.loaded {
+			v.current, v.original = s.StateDB.GetStateAndCommittedState(*a, *k)
+			v.loaded = true
+		}
+		v.warm = v.warm || lists
+	}
+	return v.current, cold
 }
 func (s *FlatState) GetStateAndCommittedState(a common.Address, k common.Hash) (common.Hash, common.Hash) {
 	i := s.storage(a, k)
@@ -253,6 +376,7 @@ func (s *FlatState) SetState(a common.Address, k, v common.Hash) common.Hash {
 	return prev
 }
 func (s *FlatState) CreateAccount(a common.Address) {
+	s.mutateCode()
 	s.StateDB.CreateAccount(a)
 	for i := range s.entries {
 		e := &s.entries[i]
@@ -262,4 +386,82 @@ func (s *FlatState) CreateAccount(a common.Address) {
 			e.value.dirty = false
 		}
 	}
+}
+
+func (s *FlatState) dropCode() {
+	if len(s.code.entries) != 0 {
+		clear(s.code.buckets)
+		clear(s.code.entries)
+		s.code.entries = s.code.entries[:0]
+	}
+}
+
+// mutateCode precedes every change to an account's code or existence.
+func (s *FlatState) mutateCode() {
+	s.code.mutated = true
+	s.dropCode()
+}
+
+// settleCode marks a transaction boundary with no open snapshots: no
+// rollback can restore earlier code any more.
+func (s *FlatState) settleCode() {
+	if s.code.mutated {
+		s.code.mutated = false
+		s.dropCode()
+	}
+}
+func (s *FlatState) codeEntry(a *common.Address) *codeEntry {
+	c := &s.code
+	if len(c.entries)*2 >= len(c.buckets) {
+		c.buckets = make([]uint32, max(16, len(c.buckets)*2))
+		for i := range c.entries {
+			c.buckets[s.codeBucket(&c.entries[i].address)] = uint32(i + 1)
+		}
+	}
+	b := s.codeBucket(a)
+	if c.buckets[b] == 0 {
+		c.entries = append(c.entries, codeEntry{address: *a, code: s.StateDB.GetCode(*a)})
+		c.buckets[b] = uint32(len(c.entries))
+	}
+	return &c.entries[c.buckets[b]-1]
+}
+func (s *FlatState) codeBucket(a *common.Address) int {
+	c := &s.code
+	mask := len(c.buckets) - 1
+	h := mix(binary.LittleEndian.Uint64(a[:])^s.secret[0], binary.LittleEndian.Uint64(a[8:])^s.secret[1])
+	i := int(mix(h^uint64(binary.LittleEndian.Uint32(a[16:])), s.secret[4])) & mask
+	for c.buckets[i] != 0 && c.entries[c.buckets[i]-1].address != *a {
+		i = (i + 1) & mask
+	}
+	return i
+}
+func (s *FlatState) GetCode(a common.Address) []byte { return s.codeEntry(&a).code }
+
+// executable returns an account's code and the hash that identifies it for
+// bytecode analysis. Empty code has no analysis and reports the empty hash.
+func (s *FlatState) executable(a *common.Address) ([]byte, common.Hash) {
+	e := s.codeEntry(a)
+	if len(e.code) == 0 {
+		return nil, types.EmptyCodeHash
+	}
+	if !e.hashed {
+		e.hash, e.hashed = s.StateDB.GetCodeHash(*a), true
+	}
+	return e.code, e.hash
+}
+func (s *FlatState) SetCode(a common.Address, code []byte, reason tracing.CodeChangeReason) []byte {
+	s.mutateCode()
+	return s.StateDB.SetCode(a, code, reason)
+}
+func (s *FlatState) CreateContract(a common.Address) {
+	s.mutateCode()
+	s.StateDB.CreateContract(a)
+}
+func (s *FlatState) SelfDestruct(a common.Address) uint256.Int {
+	s.mutateCode()
+	return s.StateDB.SelfDestruct(a)
+}
+func (s *FlatState) SelfDestruct6780(a common.Address) (uint256.Int, bool) {
+	s.mutateCode()
+	return s.StateDB.SelfDestruct6780(a)
 }

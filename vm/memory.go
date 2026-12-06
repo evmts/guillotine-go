@@ -32,6 +32,7 @@ var memoryPool = sync.Pool{
 type Memory struct {
 	store       []byte
 	lastGasCost uint64
+	out         []byte // return data of a nested frame; see (*EVM).output
 }
 
 // NewMemory returns a new memory model.

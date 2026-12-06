@@ -33,9 +33,17 @@ import (
 )
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
+	if !evm.highPrecompiles {
+		if _, low := lowAddress(&addr); !low {
+			return nil, false
+		}
+	}
 	p, ok := evm.precompiles[addr]
 	return p, ok
 }
+
+// zeroValue is the shared call value of frames that carry none.
+var zeroValue uint256.Int
 
 type BlockContext = reference.BlockContext
 type TxContext = reference.TxContext
@@ -82,7 +90,10 @@ type EVM struct {
 
 	// precompiles holds the precompiled contracts for the current epoch
 	precompiles map[common.Address]PrecompiledContract
-	cache       CodeCache
+	// highPrecompiles is set when a custom precompile sits at 0x200 or above,
+	// which rules out the address prefix test in front of the map.
+	highPrecompiles bool
+	cache           CodeCache
 	frames      []*frameSlab
 
 	hasher    crypto.KeccakState // Keccak256 hasher instance shared across opcodes
@@ -163,6 +174,12 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 // It is not thread-safe.
 func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
+	evm.highPrecompiles = false
+	for a := range precompiles {
+		if _, low := lowAddress(&a); !low {
+			evm.highPrecompiles = true
+		}
+	}
 }
 
 // SetTxContext resets the EVM with a new transaction context.
@@ -241,14 +258,14 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		ret, gas, err = RunPrecompiledContract(p, input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
-		code := evm.resolveCode(addr)
+		code, hash := evm.resolve(addr)
 		if len(code) == 0 {
 			ret, err = nil, nil // gas is unchanged
 		} else {
 			// The contract is a scoped environment for this execution context only.
 			contract := evm.callContract(caller, addr, value, gas)
 			contract.IsSystemCall = isSystemCall(caller)
-			contract.SetCallCode(evm.resolveCodeHash(addr), code)
+			contract.SetCallCode(hash, code)
 			ret, err = evm.Run(contract, input, false)
 			gas = contract.Gas
 		}
@@ -307,7 +324,8 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		// The contract is a scoped environment for this execution context only.
 		contract := evm.callContract(caller, caller, value, gas)
-		contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))
+		code, hash := evm.resolve(addr)
+		contract.SetCallCode(hash, code)
 		ret, err = evm.Run(contract, input, false)
 		gas = contract.Gas
 	}
@@ -351,7 +369,8 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 		//
 		// Note: The value refers to the original value from the parent call.
 		contract := evm.callContract(originCaller, caller, value, gas)
-		contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))
+		code, hash := evm.resolve(addr)
+		contract.SetCallCode(hash, code)
 		ret, err = evm.Run(contract, input, false)
 		gas = contract.Gas
 	}
@@ -394,15 +413,16 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	// This doesn't matter on Mainnet, where all empties are gone at the time of Byzantium,
 	// but is the correct thing to do and matters on other networks, in tests, and potential
 	// future scenarios
-	evm.StateDB.AddBalance(addr, new(uint256.Int), tracing.BalanceChangeTouchAccount)
+	evm.StateDB.AddBalance(addr, &zeroValue, tracing.BalanceChangeTouchAccount)
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(p, input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		// The contract is a scoped environment for this execution context only.
-		contract := evm.callContract(caller, addr, new(uint256.Int), gas)
-		contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))
+		contract := evm.callContract(caller, addr, &zeroValue, gas)
+		code, hash := evm.resolve(addr)
+		contract.SetCallCode(hash, code)
 
 		// When an error was returned by the EVM or when setting the creation code
 		// above we revert to the snapshot and consume any gas remaining. Additionally
@@ -576,6 +596,22 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas uint64, endowmen
 	inithash := crypto.HashData(evm.hasher, code)
 	contractAddr = crypto.CreateAddress2(caller, salt.Bytes32(), inithash[:])
 	return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
+}
+
+// resolve returns the code a call to addr executes and the hash that keys
+// its analysis. After Prague it follows one level of delegation.
+func (evm *EVM) resolve(addr common.Address) ([]byte, common.Hash) {
+	flat, ok := evm.StateDB.(*FlatState)
+	if !ok {
+		return evm.resolveCode(addr), evm.resolveCodeHash(addr)
+	}
+	code, hash := flat.executable(&addr)
+	if evm.chainRules.IsPrague {
+		if target, ok := types.ParseDelegation(code); ok {
+			return flat.executable(&target)
+		}
+	}
+	return code, hash
 }
 
 // resolveCode returns the code associated with the provided account. After
