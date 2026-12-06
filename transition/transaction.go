@@ -32,6 +32,11 @@ func ApplyTransaction(evm *vm.EVM, tx *types.Transaction, gp *core.GasPool) (*co
 	signer := types.MakeSigner(cfg, b.BlockNumber, b.Time)
 	msg, err := core.TransactionToMessage(tx, signer, b.BaseFee)
 	if err != nil {
+		// TransactionToMessage only fails during sender recovery. Both native
+		// and pure Go recovery can return backend-specific errors.
+		if !errors.Is(err, types.ErrInvalidChainId) && !errors.Is(err, types.ErrTxTypeNotSupported) {
+			return nil, errors.Join(types.ErrInvalidSig, err)
+		}
 		return nil, err
 	}
 	if t == types.BlobTxType && len(msg.BlobHashes) > eip4844.MaxBlobsPerBlock(cfg, b.Time) {

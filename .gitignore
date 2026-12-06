@@ -1,5 +1,5 @@
 bin/
 *.pprof
 *.prof
-guillotine-go-eest
-guillotine-go-bench
+/guillotine-go-eest
+/guillotine-go-bench
