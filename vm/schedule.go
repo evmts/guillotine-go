@@ -16,14 +16,18 @@ const (
 
 // CodeCache is owned by one goroutine. The table is part of the key because
 // identical code has different stack and gas rules across forks.
-type CodeCache struct{ entries map[codeKey]*heatEntry }
+type CodeCache struct {
+	first     codeKey
+	firstHeat heatEntry
+	entries   map[codeKey]*heatEntry
+}
 type codeKey struct {
 	hash  common.Hash
 	table *JumpTable
 }
 type heatEntry struct {
-	heat int
-	plan *schedule
+	calls, backedges int
+	plan             *schedule
 }
 
 const (
@@ -34,6 +38,9 @@ const (
 	compareBranch
 	dupStore
 	swapPop
+	mask160
+	dupAddLoad
+	loadShiftSigned
 )
 
 type DispatchItem struct {
@@ -91,7 +98,7 @@ func isPair(op OpCode) bool {
 	return false
 }
 func compile(code []byte, table *JumpTable) *schedule {
-	s := &schedule{labels: make([]uint32, len(code))}
+	s := &schedule{labels: make([]uint32, len(code)), items: make([]DispatchItem, 0, len(code)/3+2), words: make([]uint256.Int, 0, len(code)/8)}
 	var branches []int
 	for pc := 0; pc < len(code); {
 		start := len(s.items)
@@ -132,6 +139,17 @@ func compile(code []byte, table *JumpTable) *schedule {
 					}
 				}
 				branches = append(branches, prev)
+			} else if op == MLOAD && prev-1 > start && s.items[prev].op == uint16(ADD) && s.items[prev-1].op >= uint16(DUP1) && s.items[prev-1].op <= uint16(DUP16) {
+				dup := &s.items[prev-1]
+				dup.sub = dup.op - uint16(DUP1)
+				dup.op = dupAddLoad
+				s.items = s.items[:prev]
+			} else if op == SAR && !spec.undefined && prev-1 > start && s.items[prev].op == literalOp && s.items[prev-1].op == uint16(MLOAD) {
+				s.items[prev-1].op = loadShiftSigned
+				s.items[prev-1].arg = s.items[prev].arg
+				s.items = s.items[:prev]
+			} else if op == AND && prev > start && s.items[prev].op == literalOp && s.words[s.items[prev].arg] == (uint256.Int{^uint64(0), ^uint64(0), 0xffffffff, 0}) {
+				s.items[prev].op = mask160
 			} else if !spec.undefined && prev > start && s.items[prev].op == literalOp && isPair(op) {
 				s.items[prev].op = literalPair
 				s.items[prev].sub = uint16(op)
@@ -143,7 +161,17 @@ func compile(code []byte, table *JumpTable) *schedule {
 				s.items = append(s.items, item)
 			}
 			pc += 1 + n
-			if pc >= len(code) || OpCode(code[pc]) == JUMPDEST || spec.undefined || spec.dynamicGas != nil || op == JUMP || op == JUMPI || op == GAS || op == STOP || op >= CREATE || len(s.items)-start >= 128 {
+			if op == MLOAD {
+				if pc >= len(code) {
+					break
+				}
+				size := pushSize(OpCode(code[pc]))
+				end := pc + 1 + size
+				if size == 0 || end >= len(code) || OpCode(code[end]) != SAR || table[SAR].undefined {
+					break
+				}
+			}
+			if pc >= len(code) || OpCode(code[pc]) == JUMPDEST || spec.undefined || (spec.dynamicGas != nil && op != MLOAD) || op == JUMP || op == JUMPI || op == GAS || op == STOP || op >= CREATE || len(s.items)-start >= 128 {
 				break
 			}
 		}

@@ -14,11 +14,15 @@ import (
 // A journal refers to dense indices, which survive rehashing.
 type FlatState struct {
 	StateDB
+	buffered    bool
 	seed        maphash.Seed
 	buckets     []uint32
 	entries     []slotEntry
 	undo        []slotUndo
 	checkpoints []checkpoint
+	logs        []logRecord
+	logData     []byte
+	published   int
 }
 type slotKey struct {
 	address     common.Address
@@ -27,7 +31,7 @@ type slotKey struct {
 }
 type slotValue struct {
 	current, original, transient common.Hash
-	warm, loaded                 bool
+	warm, loaded, dirty          bool
 }
 type slotEntry struct {
 	key   slotKey
@@ -37,9 +41,48 @@ type slotUndo struct {
 	index int
 	prev  slotValue
 }
-type checkpoint struct{ snapshot, undo int }
+type checkpoint struct{ snapshot, undo, logs, data, published int }
+type logRecord struct {
+	address    common.Address
+	topics     [4]common.Hash
+	count      uint8
+	block      uint64
+	start, end int
+}
 
 func NewFlatState(db StateDB) *FlatState { return &FlatState{StateDB: db, seed: maphash.MakeSeed()} }
+
+// NewBufferedState owns storage, warmth and transient slots for a transaction.
+// Use the wrapper for all VM operations. Finalise publishes surviving writes
+// before trie commitment. A reverted simulation needs no trie writes.
+func NewBufferedState(db StateDB) *FlatState {
+	s := NewFlatState(db)
+	s.buffered = true
+	return s
+}
+func (s *FlatState) flush() {
+	if !s.buffered {
+		return
+	}
+	for i := range s.entries {
+		e := &s.entries[i]
+		if e.value.dirty {
+			s.StateDB.SetState(e.key.address, e.key.key, e.value.current)
+		}
+	}
+}
+
+// Materialize receipt objects only when publishing surviving log records.
+func (s *FlatState) publishLogs() {
+	for ; s.published < len(s.logs); s.published++ {
+		r := &s.logs[s.published]
+		s.StateDB.AddLog(&types.Log{Address: r.address, BlockNumber: r.block, Topics: append([]common.Hash(nil), r.topics[:r.count]...), Data: append([]byte(nil), s.logData[r.start:r.end]...)})
+	}
+}
+func (s *FlatState) AddLog(log *types.Log) {
+	s.publishLogs()
+	s.StateDB.AddLog(log)
+}
 func (s *FlatState) bucket(k slotKey) int {
 	mask := len(s.buckets) - 1
 	i := int(maphash.Comparable(s.seed, k)) & mask
@@ -70,7 +113,7 @@ func (s *FlatState) save(i int) {
 }
 func (s *FlatState) Snapshot() int {
 	id := s.StateDB.Snapshot()
-	s.checkpoints = append(s.checkpoints, checkpoint{id, len(s.undo)})
+	s.checkpoints = append(s.checkpoints, checkpoint{id, len(s.undo), len(s.logs), len(s.logData), s.published})
 	return id
 }
 func (s *FlatState) RevertToSnapshot(id int) {
@@ -79,7 +122,11 @@ func (s *FlatState) RevertToSnapshot(id int) {
 		panic("unknown flat state snapshot")
 	}
 	s.StateDB.RevertToSnapshot(id)
-	n := s.checkpoints[i].undo
+	mark := s.checkpoints[i]
+	s.logs = s.logs[:mark.logs]
+	s.logData = s.logData[:mark.data]
+	s.published = mark.published
+	n := mark.undo
 	for j := len(s.undo) - 1; j >= n; j-- {
 		u := s.undo[j]
 		s.entries[u.index].value = u.prev
@@ -88,15 +135,36 @@ func (s *FlatState) RevertToSnapshot(id int) {
 	s.checkpoints = s.checkpoints[:i]
 }
 func (s *FlatState) reset() {
+	s.logs = s.logs[:0]
+	s.logData = s.logData[:0]
+	s.published = 0
 	clear(s.buckets)
 	s.entries = s.entries[:0]
 	s.undo = s.undo[:0]
 	s.checkpoints = s.checkpoints[:0]
 }
-func (s *FlatState) Finalise(deleteEmpty bool) { s.StateDB.Finalise(deleteEmpty); s.reset() }
-func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, dest *common.Address, pre []common.Address, list types.AccessList) {
+func (s *FlatState) Finalise(deleteEmpty bool) {
+	s.flush()
+	s.publishLogs()
+	s.StateDB.Finalise(deleteEmpty)
 	s.reset()
-	s.StateDB.Prepare(r, sender, coinbase, dest, pre, list)
+}
+func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, dest *common.Address, pre []common.Address, list types.AccessList) {
+	s.flush()
+	s.publishLogs()
+	if len(s.checkpoints) == 0 {
+		s.reset()
+	} else {
+		// An application may snapshot before validating the transaction.
+		// Keep the dense indices and journal its transaction boundary too.
+		for i := range s.entries {
+			s.save(i)
+			s.entries[i].value = slotValue{}
+		}
+	}
+	if !s.buffered {
+		s.StateDB.Prepare(r, sender, coinbase, dest, pre, list)
+	}
 	if !r.IsBerlin {
 		return
 	}
@@ -175,7 +243,11 @@ func (s *FlatState) SetState(a common.Address, k, v common.Hash) common.Hash {
 	prev := s.entries[i].value.current
 	if prev != v {
 		s.save(i)
-		s.StateDB.SetState(a, k, v)
+		if s.buffered {
+			s.entries[i].value.dirty = true
+		} else {
+			s.StateDB.SetState(a, k, v)
+		}
 		s.entries[i].value.current = v
 	}
 	return prev
@@ -187,6 +259,7 @@ func (s *FlatState) CreateAccount(a common.Address) {
 		if e.key.address == a && e.value.loaded {
 			s.save(i)
 			e.value.loaded = false
+			e.value.dirty = false
 		}
 	}
 }

@@ -334,8 +334,10 @@ func (st *stateTransition) execute() (*core.ExecutionResult, error) {
 		// Apply EIP-7702 authorizations.
 		if msg.SetCodeAuthorizations != nil {
 			for _, auth := range msg.SetCodeAuthorizations {
-				// Note errors are ignored, we simply skip invalid authorizations here.
-				st.applyAuthorization(&auth)
+				// EIP-7702 continues to the next tuple when validation fails.
+				if err := st.applyAuthorization(&auth); err != nil {
+					continue
+				}
 			}
 		}
 
@@ -344,7 +346,7 @@ func (st *stateTransition) execute() (*core.ExecutionResult, error) {
 		// the account was deployed during this transaction. To handle correctly,
 		// simply wait until the final state of delegations is determined before
 		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); rules.IsPrague && ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 

@@ -115,7 +115,7 @@ func (w *workload) prepare() (*simulation, func() error, error) {
 	return s, trie.Close, nil
 }
 func (s *simulation) machine() *vm.EVM {
-	e := vm.NewEVM(s.block, vm.NewFlatState(s.db), s.cfg, vm.Config{})
+	e := vm.NewEVM(s.block, vm.NewBufferedState(s.db), s.cfg, vm.Config{})
 	e.SetTxContext(vm.TxContext{Origin: s.w.Tx.Caller, GasPrice: (*big.Int)(&s.w.Tx.GasPrice)})
 	return e
 }
@@ -157,6 +157,20 @@ type summary struct {
 	P95      int64   `json:"p95_ns"`
 }
 
+// The reference exits before sampling a failed preflight. Emit its failure
+// record so callers can distinguish a rejected workload from timing data.
+type failure struct {
+	Engine      string `json:"engine"`
+	Workload    string `json:"workload"`
+	Mode        string `json:"mode"`
+	Status      string `json:"status"`
+	Hardfork    string `json:"hardfork"`
+	Success     bool   `json:"success"`
+	Gas         uint64 `json:"gas_used"`
+	OutputBytes int    `json:"output_bytes"`
+	Reason      string `json:"reason"`
+}
+
 func run() (err error) {
 	path := flag.String("workload", "", "path to workload JSON")
 	engine := flag.String("engine", "guillotine-go", "engine identifier")
@@ -190,10 +204,20 @@ func run() (err error) {
 	}
 	defer func() { err = errors.Join(err, closeDB()) }()
 	machine := s.machine()
+	defer func() { machine.Release() }()
 	ref := s.call(machine)
+	if !ref.success {
+		return json.NewEncoder(os.Stdout).Encode(failure{
+			Engine: *engine, Workload: w.Name, Mode: *mode, Status: "failed", Hardfork: w.Hardfork,
+			Gas: ref.gas, OutputBytes: len(ref.out), Reason: "preflight execution reverted or failed",
+		})
+	}
 	samples := make([]int64, 0)
 	var total int64
 	for i := -*warm; i < *high; i++ {
+		if *mode == "cold" {
+			machine.Release()
+		}
 		start := time.Now()
 		if *mode == "cold" {
 			machine = s.machine()

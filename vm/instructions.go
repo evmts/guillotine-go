@@ -234,8 +234,12 @@ func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 
 	evm.hasher.Reset()
-	evm.hasher.Write(data)
-	evm.hasher.Read(evm.hasherBuf[:])
+	if _, err := evm.hasher.Write(data); err != nil {
+		return nil, err
+	}
+	if _, err := evm.hasher.Read(evm.hasherBuf[:]); err != nil {
+		return nil, err
+	}
 
 	if evm.Config.EnablePreimageRecording {
 		evm.StateDB.AddPreimage(evm.hasherBuf, data)
@@ -928,9 +932,20 @@ func makeLog(size int) executionFunc {
 		if evm.readOnly {
 			return nil, ErrWriteProtection
 		}
-		topics := make([]common.Hash, size)
 		stack := scope.Stack
 		mStart, mSize := stack.pop(), stack.pop()
+		if state, ok := evm.StateDB.(*FlatState); ok && state.buffered && evm.Config.Tracer == nil {
+			record := logRecord{address: scope.Contract.Address(), block: evm.Context.BlockNumber.Uint64(), count: uint8(size), start: len(state.logData)}
+			for i := 0; i < size; i++ {
+				word := stack.pop()
+				record.topics[i] = word.Bytes32()
+			}
+			state.logData = append(state.logData, scope.Memory.GetPtr(mStart.Uint64(), mSize.Uint64())...)
+			record.end = len(state.logData)
+			state.logs = append(state.logs, record)
+			return nil, nil
+		}
+		topics := make([]common.Hash, size)
 		for i := 0; i < size; i++ {
 			addr := stack.pop()
 			topics[i] = addr.Bytes32()

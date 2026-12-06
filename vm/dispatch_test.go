@@ -91,3 +91,63 @@ func TestExecutionTiers(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryFusions(t *testing.T) {
+	patterns := []struct {
+		ops []byte
+		tag uint16
+	}{
+		{[]byte{0x80, 0x01, 0x51}, dupAddLoad},
+		{[]byte{0x51, 0x60, 0x04, 0x1d}, loadShiftSigned},
+		{append(append([]byte{0x73}, bytes.Repeat([]byte{0xff}, 20)...), 0x16), mask160},
+	}
+	for _, tc := range patterns {
+		// Store 0x80 at word zero, leave an offset on the stack, apply the
+		// sequence and return the resulting word.
+		code := append([]byte{0x60, 0x80, 0x5f, 0x52, 0x5f, 0x5b}, tc.ops...)
+		code = append(code, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3)
+		sched := compile(code, &osakaInstructionSet)
+		found := false
+		for _, it := range sched.items {
+			found = found || it.op == tc.tag
+		}
+		if !found {
+			t.Fatalf("missing fusion in %x", code)
+		}
+		for _, gas := range []uint64{12, 21, 31, 1000} {
+			var left uint64
+			var got []byte
+			var fault error
+			for _, tier := range []Tier{Tier0, Tier1} {
+				e := &EVM{Config: Config{Tier: tier}, table: &osakaInstructionSet}
+				c := NewContract(common.Address{}, common.Address{}, new(uint256.Int), gas)
+				c.SetCallCode(crypto.Keccak256Hash(code), code)
+				out, err := e.Run(c, nil, false)
+				e.Release()
+				if tier == Tier0 {
+					got, left, fault = out, c.Gas, err
+					continue
+				}
+				if err != fault || !bytes.Equal(got, out) || (err == nil && c.Gas != left) {
+					t.Fatalf("tier mismatch code=%x gas=%d", code, gas)
+				}
+			}
+		}
+	}
+}
+
+func TestColdFrameAllocations(t *testing.T) {
+	e := &EVM{Config: Config{Tier: Tier0}, table: &osakaInstructionSet}
+	defer e.Release()
+	c := NewContract(common.Address{}, common.Address{}, new(uint256.Int), 100)
+	c.SetCallCode(common.Hash{}, []byte{0x60, 0x01, 0x60, 0x02, 0x01, 0x5f, 0x52, 0x00})
+	allocations := testing.AllocsPerRun(100, func() {
+		c.Gas = 100
+		if _, err := e.Run(c, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("cold execution with reusable slab allocated %.1f objects", allocations)
+	}
+}

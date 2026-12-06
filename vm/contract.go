@@ -32,6 +32,7 @@ type Contract struct {
 	address common.Address
 
 	schedule *schedule
+	lastJump uint64 // one plus the most recent proven destination
 
 	Code     []byte
 	CodeHash common.Hash
@@ -70,7 +71,14 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	if c.schedule != nil {
 		return c.schedule.labels[udest] != 0
 	}
-	return instructionBoundary(c.Code, int(udest))
+	if c.lastJump == udest+1 {
+		return true
+	}
+	if !instructionBoundary(c.Code, int(udest)) {
+		return false
+	}
+	c.lastJump = udest + 1
+	return true
 }
 
 // GetOp returns the n'th element in the contract's byte array
@@ -125,6 +133,8 @@ func (c *Contract) Value() *uint256.Int {
 
 // SetCallCode sets the code of the contract,
 func (c *Contract) SetCallCode(hash common.Hash, code []byte) {
+	c.schedule = nil
+	c.lastJump = 0
 	c.Code = code
 	c.CodeHash = hash
 }

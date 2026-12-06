@@ -130,7 +130,8 @@ func decode(raw []byte, tx *types.Transaction) error {
 }
 func verify(pre *state.StateDB, b vm.BlockContext, cfg *params.ChainConfig, tier vm.Tier, sender *common.Address, p post) error {
 	db := pre.Copy()
-	evm := vm.NewEVM(b, vm.NewFlatState(db), cfg, vm.Config{Tier: tier})
+	evm := vm.NewEVM(b, vm.NewBufferedState(db), cfg, vm.Config{Tier: tier})
+	defer evm.Release()
 	snapshot := db.Snapshot()
 	var tx types.Transaction
 	err := decode(p.TxBytes, &tx)
@@ -164,7 +165,11 @@ func verify(pre *state.StateDB, b vm.BlockContext, cfg *params.ChainConfig, tier
 		return fmt.Errorf("exception got %q want %q", actual, p.ExpectException)
 	}
 	// Invalid transactions leave even an initially empty account untouched.
-	root := db.IntermediateRoot(err == nil && cfg.IsEIP158(b.BlockNumber))
+	deleteEmpty := err == nil && cfg.IsEIP158(b.BlockNumber)
+	if err == nil {
+		evm.StateDB.Finalise(deleteEmpty)
+	}
+	root := db.IntermediateRoot(deleteEmpty)
 	if db.Error() != nil {
 		return db.Error()
 	}
