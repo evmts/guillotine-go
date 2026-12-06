@@ -1,6 +1,93 @@
 # Cloudflare benchmarks
 
-Guillotine Go now runs the 45-workload corpus at **1.93× Zig Guillotine's time cold and 1.72× warm**, down from 6.02× and 3.51× for the previous release. By geometric mean of paired workload medians it is **3.12× faster cold and 2.04× faster warm** than that release.
+## Canonical tracing and cross-port optimizations
+
+Cloudflare job `ca77250a68fee32359a88193` measured the release against `64540d44` and Zig on the same four-vCPU container with Go 1.27.4, PGO and `GOAMD64=v3`. The table reports the geometric mean of paired workload speeds. A speed of 1.0× matches Zig. Each cell in the timing table is the median of three runs of 15 samples, with five requested warmups per run.
+
+| Mode | Previous speed vs Zig | Current speed vs Zig | Speedup vs previous | Faster workloads vs previous |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 0.538× | **0.544×** | 1.012× | 27/45 |
+| Warm | 0.623× | **0.627×** | 1.006× | 23/45 |
+
+Against the previous Go build, the warm transient-storage loop sped up 2.75×, storage and STATICCALL each sped up 1.17×, and the two Keccak workloads sped up 1.10–1.12×. Warm factorial rose from 24.44 to 27.81 µs and Fibonacci from 20.51 to 29.05 µs. The corpus-wide speeds remain below the 0.75× Zig target in both modes.
+
+All three timing rounds matched Zig on success, gas used and output for 90/90 workload/mode pairs. The release passed 66,652/66,652 EEST v21.0.3 Frontier–Osaka post cases in each of adaptive, forced Tier 0 and forced Tier 1. The release binary's SHA-256 is `748043f8c5687a292d6a6e9b5208e0555022b0bb40b8ecbfa1fe0a994fb0131d`. Job `c5c4fa47b4ddaedc74180b1d` trained the checked-in profile with `scripts/pgo.sh`.
+
+Buffered calls now take a local journal checkpoint. A backend write materializes its outstanding trie snapshots in nesting order. Storage and transient accesses use a 64-entry memo, and short keys can reuse an integer slot index throughout a frame. The schedule fuses numeric and memory trigrams, static comparisons and constant returns. One-limb literal divisors carry an analysis-time reciprocal. Empty Keccak returns the protocol constant. Fixed 32- and 64-byte hashes use a single padded block with an unrolled amd64 permutation and AVX2 dispatch on supported CPUs.
+
+<details>
+<summary>All 45 paired timing medians in nanoseconds</summary>
+
+| Workload | Previous cold | Current cold | Zig cold | Previous warm | Current warm | Zig warm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `snailtracer` | 75,233,365 | 81,948,645 | 33,546,088 | 50,472,057 | 53,605,886 | 28,723,818 |
+| `erc20_transfer` | 8,711,790 | 7,884,089 | 5,501,710 | 8,537,299 | 7,748,669 | 5,120,690 |
+| `hash_10k` | 6,280,369 | 5,518,819 | 3,088,550 | 5,052,100 | 4,614,130 | 3,092,450 |
+| `fibonacci` | 24,010 | 28,000 | 10,160 | 20,509 | 29,050 | 9,540 |
+| `factorial` | 25,610 | 30,500 | 8,920 | 24,440 | 27,810 | 8,209 |
+| `bswap64` | 1,820 | 1,840 | 960 | 800 | 770 | 660 |
+| `counter` | 1,460 | 1,910 | 840 | 590 | 530 | 671 |
+| `weth` | 4,120 | 4,010 | 2,190 | 3,051 | 2,880 | 1,790 |
+| `usdc_proxy` | 4,130 | 3,080 | 1,009 | 1,090 | 1,010 | 580 |
+| `fiat_token` | 1,510 | 2,120 | 770 | 650 | 860 | 520 |
+| `uniswap_v2_pair` | 1,860 | 2,080 | 940 | 760 | 700 | 600 |
+| `uniswap_v3_pool` | 27,710 | 28,700 | 11,550 | 12,680 | 13,460 | 9,330 |
+| `seaport` | 1,940 | 1,940 | 1,080 | 1,540 | 1,000 | 850 |
+| `curve_stableswap` | 95,640 | 79,780 | 43,240 | 54,730 | 61,670 | 25,600 |
+| `burntpix` | 46,596,678 | 50,935,837 | 21,239,369 | 36,048,629 | 38,815,228 | 18,310,128 |
+| `push0_proxy` | 2,000 | 2,490 | 500 | 660 | 769 | 390 |
+| `precompile_ecrecover` | 36,990 | 34,950 | 28,070 | 32,730 | 33,100 | 22,170 |
+| `precompile_sha256` | 3,880 | 2,871 | 1,030 | 2,810 | 2,840 | 1,160 |
+| `precompile_modexp` | 1,408,440 | 1,415,419 | 1,144,150 | 1,460,530 | 1,421,100 | 1,090,030 |
+| `precompile_bn254_pairing` | 519,220 | 521,590 | 551,200 | 522,910 | 495,590 | 548,760 |
+| `precompile_bls12_381` | 5,751 | 4,950 | 2,900 | 4,690 | 4,680 | 2,809 |
+| `precompile_kzg` | 942,180 | 962,060 | 752,250 | 986,730 | 947,200 | 745,930 |
+| `precompile_p256verify` | 58,830 | 57,590 | 39,860 | 55,960 | 63,120 | 39,920 |
+| `onchain_lm_v2` | 279,740,203 | 269,964,514 | 125,177,933 | 261,075,495 | 261,080,565 | 129,064,462 |
+| `aggregation_router_v6` | 405,930 | 399,480 | 242,820 | 173,970 | 178,800 | 129,420 |
+| `universal_router` | 94,380 | 88,211 | 69,780 | 45,540 | 44,730 | 34,050 |
+| `entry_point_v0_7` | 239,020 | 235,420 | 185,080 | 178,380 | 182,489 | 127,150 |
+| `curve_tricrypto2` | 122,100 | 111,471 | 60,950 | 33,760 | 47,420 | 19,070 |
+| `balancer_vault` | 81,831 | 104,540 | 61,520 | 38,640 | 39,640 | 31,670 |
+| `succinct_staking` | 20,130 | 19,010 | 21,709 | 7,340 | 7,240 | 3,760 |
+| `uniswap_v4_pool_manager` | 29,200 | 28,360 | 6,230 | 6,440 | 7,810 | 5,900 |
+| `curve_3pool` | 36,130 | 50,360 | 12,440 | 19,140 | 16,330 | 8,100 |
+| `usdt` | 9,610 | 9,240 | 4,760 | 4,710 | 4,490 | 3,500 |
+| `univ2_router` | 2,780 | 2,660 | 1,860 | 880 | 1,180 | 620 |
+| `airdrop` | 1,870 | 1,760 | 1,350 | 720 | 760 | 530 |
+| `bswap64_opt` | 1,660 | 2,380 | 1,010 | 810 | 1,110 | 910 |
+| `loop_arithmetic` | 91,660 | 83,700 | 59,430 | 88,951 | 100,170 | 54,600 |
+| `loop_memory` | 41,011 | 65,120 | 32,890 | 39,620 | 48,350 | 35,920 |
+| `loop_storage` | 57,230 | 47,420 | 33,010 | 53,020 | 45,340 | 19,010 |
+| `loop_staticcall` | 59,160 | 54,090 | 19,400 | 56,200 | 48,000 | 18,750 |
+| `cold_large_contract` | 1,300 | 980 | 450 | 390 | 310 | 340 |
+| `loop_keccak_unique` | 892,800 | 783,969 | 574,490 | 856,090 | 766,850 | 503,620 |
+| `loop_transient_storage` | 164,630 | 75,030 | 67,620 | 170,440 | 62,049 | 74,180 |
+| `deep_call_revert` | 24,210 | 20,600 | 105,540 | 19,690 | 15,950 | 13,170 |
+| `loop_create2_deploy` | 220,440 | 214,630 | 53,791 | 181,671 | 179,950 | 54,030 |
+
+</details>
+
+### Trace verification
+
+The C++ comparison covered every step of factorial (18,018) and the CLOB matching engine (24,781), including static gas cost, gas left, stack, depth, memory size and refund. Both final summaries agreed on success, gas and output. The release gate also checked both profile modes against the opcode stream on factorial, storage, transient storage, nested static calls and a direct SHA-256 precompile call. The latter has zero EVM opcodes and one precompile invocation.
+
+`wall_ns` measures a call on the ordinary VM. Separate replays collect the adaptive counters and the per-frame opcode trigrams. Tier 1 dispatches include block guards and links. Cumulative compile time comes from the instrumented replay. The Go compiler emits separate ordinary and observed loops. An object-code check verified that the counter increments compile out of the ordinary Tier 0 and Tier 1 loops.
+
+### 214-workload fleet suite
+
+Cloudflare job `5385212f78fcd3a7946f6ef4` compared the release, `64540d44` and Zig across all 214 development workloads, with three warmups and seven samples. All 428 cold/warm comparisons matched. The fleet composite weights micro, combination and realistic tiers and clips individual ratios. The flat speed column uses the unweighted geometric mean.
+
+| Mode | Previous composite | Current composite | Previous flat speed | Current flat speed | Current wins vs Zig |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm | 0.562× | 0.585× | 0.447× | 0.459× | 23/214 |
+| Cold | 0.670× | 0.679× | 0.491× | 0.481× | 24/214 |
+
+Direct receipt-log RLP encoding and the other changes together improved the three log workloads by 1.024× warm and 1.042× cold against the previous Go build. Warm payload-size sweeps fell from 22,013 to 17,796 ns. The warm topic sweep rose from 52,759 to 56,315 ns and the warm revert/discard case rose from 49,264 to 53,200 ns.
+
+## Earlier performance sprint at `64540d44`
+
+Commit `64540d44` ran the 45-workload corpus at **1.93× Zig Guillotine's time cold and 1.72× warm**, down from 6.02× and 3.51× for the previous release. By geometric mean of paired workload medians it is **3.12× faster cold and 2.04× faster warm** than that release.
 
 One Cloudflare job produced every number in the summary and the timing table: `06c3210dd3f8e27152240521`. It checked `gofmt`, then ran `go vet`, the unit tests, the race tests for `vm`, all 66,652 Frontier–Osaka state-test post cases in each of the three execution modes, and three interleaved timing rounds. All three rounds matched Zig on success, gas and output bytes for 90 of 90 workload and mode pairs. The new build was faster than the previous release in 42 of 45 cold medians and 43 of 45 warm medians. The five exceptions are four precompile medians and cold `loop_keccak_unique`, whose time is spent inside the same cryptographic code in both builds.
 
@@ -19,15 +106,15 @@ Workloads beyond 3× of Zig:   cold 36 → 5 of 45    warm 28 → 4 of 45
 
 [PERF_REVIEW.md](PERF_REVIEW.md) holds the profile-backed diagnosis behind each change and the list of what remains.
 
-## Method
+### Method
 
 The job used four AMD EPYC vCPUs, Linux amd64 and Go 1.27.4. Each round ran Zig, the new build and the previous release back to back for every workload and mode, so all three saw the same machine conditions. Each run took 15 timed samples after five requested warmups; the Zig runner applies its own slow-workload warmup cap. The table reports the median over three rounds of the per-run median. Absolute times vary between container allocations. Ratios within one job are the comparable figures.
 
-"Before" is commit `8a73b4f0`, built in the same job from its own source tree with its own profile and `GOAMD64=v3`. Its SHA-256 is `5e6377cb157ecfaac6cdef3f5792ab01b08b64e6c460f0a63febdbf8d38d22b7`. "After" is this commit with the retrained profile and `GOAMD64=v3`. Its SHA-256 is `5debeafc561f2168d6ab35b506a0e1aaad74ae7f21fc6c6cdd24669cea446498`.
+"Before" is commit `8a73b4f0`, built in the same job from its own source tree with its own profile and `GOAMD64=v3`. Its SHA-256 is `5e6377cb157ecfaac6cdef3f5792ab01b08b64e6c460f0a63febdbf8d38d22b7`. "After" is commit `64540d44` with the retrained profile and `GOAMD64=v3`. Its SHA-256 is `5debeafc561f2168d6ab35b506a0e1aaad74ae7f21fc6c6cdd24669cea446498`.
 
 Cold samples create a new VM, code cache and state wrapper. Frame slabs, flat-state tables and schedule buffers come from process-level pools, emptied before reuse; no analysis survives between samples. Warm samples reuse the VM, its compiled schedules and its code cache. Both time the call and the state rollback. JSON parsing and initial trie construction happen outside the sample.
 
-## Median wall time in nanoseconds
+### Median wall time in nanoseconds
 
 | Workload | Before cold | After cold | Zig cold | Before warm | After warm | Zig warm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +164,7 @@ Cold samples create a new VM, code cache and state wrapper. Frame slabs, flat-st
 | `deep_call_revert` | 111,050 | 29,780 | 142,021 | 60,520 | 25,500 | 14,190 |
 | `loop_create2_deploy` | 425,750 | 242,540 | 63,820 | 338,280 | 238,881 | 66,860 |
 
-## The gaps this sprint targeted
+### The gaps this sprint targeted
 
 Go time divided by Zig time, from the table above.
 
@@ -106,7 +193,7 @@ Go time divided by Zig time, from the table above.
 | Keccak | `hash_10k` | warm | 2.28 | 1.68 |
 |  | `loop_keccak_unique` | warm | 1.42 | 1.18 |
 
-## Allocation
+### Allocation
 
 Warm figures are per simulated call with rollback on a reused VM, from the Go benchmark driver. Cold figures build a new VM per call. The first seven "before" rows are the figures the previous release recorded for the same driver. The other "before" rows come from profiling jobs `8c95858cfe56ccad23a3a7bf` and `132c88050e84c698827aa1e3` on commit `8a73b4f0`. All "after" figures come from job `989c0d036e90588de46b7e95`.
 
@@ -126,11 +213,11 @@ Warm figures are per simulated call with rollback on a reused VM, from the Go be
 
 The one allocation that remains in most warm calls is the copy of the top-level return data, which the caller owns. The Tier 0 allocation regression test still requires zero allocations per frame.
 
-## Compiler profile
+### Compiler profile
 
 `cmd/guillotine-go-bench/default.pgo` was retrained on this code in job `8cb0ca6b096313be4b111b8e` with `scripts/pgo.sh`. It merges warm profiles of 12 workloads with cold profiles of four, so the Tier 0 loop and the lazy compiler carry weight alongside the Tier 1 loop. `go build` applies it to the benchmark command automatically. An unprofiled build measured 1.91× cold and 1.68× warm against Zig in job `bf156e927cd67cb54a1f926a`. The profile's effect is within the noise between container allocations.
 
-## Crypto selection
+### Crypto selection
 
 Unchanged from the previous release. The three-run median for ECRECOVER was 35,856 ns/op with cgo secp256k1 and 145,635 ns/op in the no-cgo build. For the KZG workload the Go backend measured 1,513,795 ns/op versus 1,610,481 ns/op for c-kzg. The default build uses cgo recovery and Go KZG.
 

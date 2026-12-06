@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/evmts/guillotine-go/chain"
 	"github.com/evmts/guillotine-go/vm"
@@ -117,4 +118,40 @@ func TestConstantinopleStorageMetering(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCleanBalancesAfterRollback(t *testing.T) {
+	addr := common.Address{19: 42}
+	db, trie, err := chain.PreState(types.GenesisAlloc{addr: {Balance: big.NewInt(7)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := trie.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	s := vm.NewBufferedState(db)
+	defer s.Release()
+	zero := new(uint256.Int)
+	reason := tracing.BalanceChangeUnspecified
+	read := func(want uint64) {
+		t.Helper()
+		credit := s.AddBalance(addr, zero, reason)
+		debit := s.SubBalance(addr, zero, reason)
+		if credit.Uint64() != want || debit.Uint64() != want || !s.Exist(addr) {
+			t.Fatalf("balance want %d, got %v and %v", want, credit, debit)
+		}
+	}
+	read(7)
+	outer := s.JournalSnapshot()
+	s.SubBalance(addr, uint256.NewInt(2), reason)
+	read(5)
+	inner := s.JournalSnapshot()
+	s.AddBalance(addr, uint256.NewInt(4), reason)
+	read(9)
+	inner.Revert()
+	read(5)
+	outer.Revert()
+	read(7)
 }

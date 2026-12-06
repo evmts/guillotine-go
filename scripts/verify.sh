@@ -6,11 +6,13 @@
 set -euo pipefail
 export GOAMD64=v3
 go version
+test -z "$(gofmt -l vm chain transition cmd)"
 go vet ./...
 go test ./...
 go test -race ./vm/
 scripts/eest.sh
 go build -o /tmp/guillotine-go-bench ./cmd/guillotine-go-bench
+python3 scripts/check_trace.py /tmp/guillotine-go-bench
 baseline=()
 if [[ -n "${BEFORE:-}" ]]; then
   (cd "$BEFORE" && go build -o /tmp/guillotine-go-before ./cmd/guillotine-go-bench)

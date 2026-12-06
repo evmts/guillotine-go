@@ -138,13 +138,13 @@ func (s *simulation) call(e *vm.EVM) result {
 	if limit < max(s.intrinsic, s.floor) {
 		return result{gas: limit}
 	}
-	db := e.StateDB
+	db := e.StateDB.(*vm.FlatState)
 	db.Prepare(s.rules, tx.Caller, s.block.Coinbase, &tx.To, vm.ActivePrecompiles(s.rules), s.accesses)
-	checkpoint := db.Snapshot()
+	checkpoint := db.JournalSnapshot()
 	out, left, err := e.Call(tx.Caller, tx.To, tx.Input, limit-s.intrinsic, s.value)
 	used := limit - left
 	used -= min(used/5, db.GetRefund())
-	db.RevertToSnapshot(checkpoint)
+	checkpoint.Revert()
 	return result{err == nil, max(used, s.floor), out}
 }
 
@@ -185,7 +185,12 @@ func run() (err error) {
 	low := flag.Int("min-samples", 15, "minimum samples")
 	high := flag.Int("max-samples", 200, "maximum samples")
 	target := flag.Int("target-ms", 1500, "target sampled time in milliseconds")
+	steps := flag.String("trace", "", "write canonical opcode NDJSON to path or -")
+	profile := flag.String("trace-profile", "", "write a dispatch and opcode profile to path or -")
 	flag.Parse()
+	if *steps != "" && *profile != "" {
+		return errors.New("select one trace format")
+	}
 	if *engine != "guillotine-go" || (*mode != "warm" && *mode != "cold") || *warm < 0 || *low < 1 || *high < *low || *target < 0 {
 		return errors.New("invalid benchmark options")
 	}
@@ -209,6 +214,12 @@ func run() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, closeDB()) }()
+	if *steps != "" {
+		return writeTrace(*steps, func(enc *json.Encoder) error { return s.steps(enc) })
+	}
+	if *profile != "" {
+		return writeTrace(*profile, func(enc *json.Encoder) error { return s.profile(enc, *mode, *warm) })
+	}
 	machine := s.machine()
 	defer func() { release(machine) }()
 	ref := s.call(machine)

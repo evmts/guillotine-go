@@ -1,10 +1,12 @@
 # Guillotine Go
 
+> **Project notice.** Guillotine Go passes **100% of the official Ethereum state tests** for Frontier–Osaka in EEST v21.0.3 (66,652/66,652 post cases). Its primary purpose is to serve as an experimental cross-language testbed for improving the official Zig Guillotine EVM. Anyone is welcome to fork it. [Official Zig Guillotine EVM](https://github.com/evmts/guillotine)
+
 Guillotine Go executes Ethereum bytecode from Frontier through Osaka with a cold interpreter and a compiled dispatch schedule. It includes signed transaction execution, fork-specific precompiles at addresses 0x01–0x11 and 0x100, and RLP and Merkle Patricia trie integration.
 
 ## Verification
 
-One Cloudflare job on Go 1.27.4 with four vCPUs (`06c3210dd3f8e27152240521`) ran the whole gate: a `gofmt` check, `go vet`, the unit tests, the race tests for `vm`, the state tests and the timed comparison.
+Cloudflare job `ca77250a68fee32359a88193` ran the release gate with Go 1.27.4 on four vCPUs. It checked formatting, `go vet`, unit tests, race tests for `vm`, EEST, trace schemas and timed Zig parity.
 
 The state-test runner passed **66,652 / 66,652** Ethereum execution spec post cases in each of adaptive, forced Tier 0, and forced Tier 1 execution. The runner reads the signed envelope for every post, recovers the sender, executes it against the fixture prestate, and compares the exception, state root, and log hash. The v21.0.3 archive contains 10,693 state-test JSON files. The archive has no posts labelled Constantinople. A focused VM test checks EIP-1283 gas and refunds on both sides of the ConstantinopleFix change. Amsterdam lies outside this interpreter's fork range.
 
@@ -14,15 +16,9 @@ A differential unit test runs 4,000 random programs through Tier 0, Tier 1 and a
 
 ## Performance
 
-By geometric mean over the 45 workloads, Guillotine Go takes **1.93× Zig Guillotine's time cold and 1.72× warm**. The previous release took 6.02× and 3.51× in the same job, and this release is **3.12× faster cold and 2.04× faster warm** by geometric mean of paired medians. It is within 2× of Zig on 26 workloads cold and 32 warm; the previous release managed 7 and 12.
+Across 45 workloads, Guillotine Go ran at **0.544× Zig's speed cold and 0.627× warm**. The previous Go build (`64540d44`) measured 0.538× cold and 0.623× warm in the same comparison. On the 214-workload fleet suite, all 428 output and gas comparisons matched Zig. The fleet's weighted composite scores were 0.679× cold and 0.585× warm.
 
-```
-Go time / Zig time    before   after
-cold                    6.02    1.93
-warm                    3.51    1.72
-```
-
-[BENCHMARKS.md](BENCHMARKS.md) has the per-workload timings, allocation counts and reproduction commands. [PERF_REVIEW.md](PERF_REVIEW.md) has the profile-backed diagnosis and what remains.
+The benchmark report includes the paired timings, trace comparisons and reproduction commands. The earlier performance review documents the changes leading up to `64540d44`. [Benchmarks](BENCHMARKS.md) · [Earlier performance review](PERF_REVIEW.md)
 
 ## Execution
 
@@ -30,7 +26,7 @@ warm                    3.51    1.72
 - Adaptive execution counts calls and backward jumps per code hash and fork table. The third call of a contract runs compiled from its entry point. Before that, a contract that has taken eight back edges compiles each loop it enters and leaves straight-line code in Tier 0. The tiers hand a frame to each other through a driver loop, without nesting.
 - Tier 1 compiles lazily by region: only the blocks that execution reaches, and only their jump destinations that are taken. Its 16-byte dispatch items contain no pointers. A block header records the static gas charge and the legal entry stack range. Opcodes that observe the gas left, and control transfers, terminate blocks. If a block fails its entry check, execution replays from that byte offset in Tier 0 to preserve the first observable fault.
 - The Tier 1 loop addresses operands through an unsafe stack pointer and has inline cases for arithmetic, comparison, shifts, memory, calldata, storage and transient storage. Fused items cover a literal with arithmetic, a shift or a memory access; comparisons with static branches; DUP with a branch, ADD or MSTORE; and SWAP with POP. The 1,024-word frame stack uses little-endian four-limb words. Arithmetic uses `math/bits` and the holiman wide-integer routines. Frames and memory slabs survive sibling calls, and a nested frame returns into a buffer its slab owns.
-- Buffered state uses open addressing for storage and warmth, with a seeded multiply-mix hash and one lookup per SLOAD or SSTORE. Dense integer indices keep the undo journal valid when the table grows, and an entry is journaled once per snapshot epoch. The wrapper caches contract code until a code mutation or rollback. Call snapshots cover storage, transient storage, warmth, and logs. Finalisation publishes surviving writes and receipt logs to the trie backend.
+- Buffered state uses open addressing for storage and warmth, with a seeded multiply-mix hash and one lookup per SLOAD or SSTORE. Dense integer indices keep the undo journal valid when the table grows, and an entry is journaled once per snapshot epoch. The wrapper caches contract code until a code mutation or rollback. Call snapshots cover storage, transient storage, warmth, and logs. Buffered child calls take a trie-backend snapshot on the first backend write. A 64-entry slot memo and frame-local indices avoid repeated lookups. LOG instructions append RLP directly to the transaction buffer. Finalisation publishes surviving writes and receipt logs to the trie backend.
 
 The VM adapts go-ethereum v1.16.9 opcode semantics, gas tables and transaction handling. The pinned library supplies trie persistence, RLP, and cryptographic precompiles. See [NOTICE.md](NOTICE.md) for provenance and licensing.
 
@@ -57,6 +53,22 @@ NEED_EEST=1 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'scripts/verify.s
 ```
 
 The benchmark command automatically uses the checked-in CPU profile. Build with `-pgo=off` for an unprofiled binary. A successful benchmark emits one JSON record with verification results and sample statistics. A failed preflight emits the Zig failure record before sampling.
+
+## Trace a workload
+
+`--trace` executes one call and writes one JSON record before each opcode, followed by a summary. The stack runs from bottom to top. Gas and refund are the pre-opcode values, and `gasCost` is the static charge. A precompile called directly can produce a summary with zero steps.
+
+`--trace-profile` times an ordinary call, then replays it to count adaptive dispatches and individual opcodes. A warm profile uses the same preflight and warmups for timing and dispatch counting. Trigrams stay within their call frame. Both flags accept a file path or `-` for stdout.
+
+```sh
+NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
+  GOAMD64=v3 go build -o /tmp/bench ./cmd/guillotine-go-bench
+  /tmp/bench --workload factorial --trace /tmp/factorial.ndjson
+  head -n 2 /tmp/factorial.ndjson
+  tail -n 1 /tmp/factorial.ndjson
+  /tmp/bench --workload factorial --mode warm --warmup 5 --trace-profile -
+'
+```
 
 ## Embed the VM
 

@@ -161,3 +161,39 @@ func (x *U256) storeWord(p unsafe.Pointer) {
 func (z *U256) setAddress(a *[20]byte) {
 	*z = U256{binary.BigEndian.Uint64(a[12:]), binary.BigEndian.Uint64(a[4:]), uint64(binary.BigEndian.Uint32(a[:])), 0}
 }
+
+// A one-limb constant is normalized once during analysis. The other limbs
+// hold its Möller–Granlund reciprocal and normalization shift.
+func prepareDivisor(d uint64) U256 {
+	shift := uint(bits.LeadingZeros64(d))
+	d <<= shift
+	recip, _ := bits.Div64(^d, ^uint64(0), d)
+	return U256{d, recip, uint64(shift)}
+}
+func (z *U256) divPrepared(divisor *U256) {
+	d, v, shift := divisor[0], divisor[1], divisor[2]
+	i := 3
+	for i > 0 && z[i] == 0 {
+		i--
+	}
+	rem := z[i] >> (64 - shift)
+	for ; i >= 0; i-- {
+		x := z[i] << shift
+		if i > 0 {
+			x |= z[i-1] >> (64 - shift)
+		}
+		hi, lo := bits.Mul64(v, rem)
+		lo, carry := bits.Add64(lo, x, 0)
+		q := hi + rem + carry + 1
+		rem = x - q*d
+		if rem > lo {
+			q--
+			rem += d
+		}
+		if rem >= d {
+			q++
+			rem -= d
+		}
+		z[i] = q
+	}
+}

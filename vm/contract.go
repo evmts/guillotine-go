@@ -62,6 +62,9 @@ func NewContract(caller common.Address, address common.Address, value *uint256.I
 }
 
 func (c *Contract) validJumpdest(dest *uint256.Int) bool {
+	return validJumpdest(silent{}, c, dest)
+}
+func validJumpdest[P probeMode](probe P, c *Contract, dest *uint256.Int) bool {
 	udest, overflow := dest.Uint64WithOverflow()
 	// PC cannot go beyond len(code) and certainly can't be bigger than 63bits.
 	// Don't bother checking for JUMPDEST in that case.
@@ -74,6 +77,9 @@ func (c *Contract) validJumpdest(dest *uint256.Int) bool {
 	}
 	if c.lastJump == udest+1 || c.schedule != nil && c.schedule.proven(int(udest)) {
 		return true
+	}
+	if len(probe) != 0 {
+		probe.counters().Proofs++
 	}
 	if c.jumps != nil {
 		if boundary, known := c.jumps.prove(c.Code, udest); known {

@@ -3,6 +3,7 @@ package vm
 import (
 	"encoding/binary"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -120,6 +121,14 @@ const (
 	dupAdd                        // DUPn, ADD
 	dupMstore                     // DUPn, MSTORE
 	swapPop                       // SWAPn, POP
+	mloadSar
+	dupAddMload
+	dupSwapMul
+	dupSwapAdd
+	dupCompareJumpi
+	divRecipK
+	returnK
+	revertK
 )
 
 // Static branches keep the target byte offset in pc and resolve it to an
@@ -230,11 +239,11 @@ func (s *schedule) setLabel(pc int, l uint32) {
 func (s *schedule) proven(pc int) bool { return s.label(pc) != 0 }
 
 // entry returns the item index for a known instruction boundary.
-func (s *schedule) entry(pc int, eager bool) int {
+func scheduleEntry[P probeMode](probe P, s *schedule, pc int, eager bool) int {
 	if l := s.label(pc) &^ (jumpdestLabel | visitedLabel); l != 0 {
 		return int(l) - 1
 	}
-	return s.compile(pc, eager)
+	return scheduleCompile(probe, s, pc, eager)
 }
 
 // Results of target other than an item index.
@@ -244,7 +253,7 @@ const (
 )
 
 // target returns the item index for a jump destination.
-func (s *schedule) target(dest uint64, eager bool) int {
+func scheduleTarget[P probeMode](probe P, s *schedule, dest uint64, eager bool) int {
 	if dest >= uint64(len(s.code)) || OpCode(s.code[dest]) != JUMPDEST {
 		return invalidTarget
 	}
@@ -253,6 +262,9 @@ func (s *schedule) target(dest uint64, eager bool) int {
 		return int(l) - 1
 	}
 	if l == 0 {
+		if len(probe) != 0 {
+			probe.counters().Proofs++
+		}
 		if !instructionBoundary(s.code, int(dest)) {
 			return invalidTarget
 		}
@@ -261,14 +273,19 @@ func (s *schedule) target(dest uint64, eager bool) int {
 			return deferredTarget
 		}
 	}
-	return s.compile(int(dest), eager)
+	return scheduleCompile(probe, s, int(dest), eager)
 }
 
 // compile emits consecutive blocks from an uncompiled instruction boundary
 // until control cannot fall through or reaches compiled code. A link item
 // defers the rest once the region is long enough, or, for a lazy caller,
 // at the first conditional branch.
-func (s *schedule) compile(pc int, eager bool) int {
+func scheduleCompile[P probeMode](probe P, s *schedule, pc int, eager bool) int {
+	if len(probe) != 0 {
+		p := probe.counters()
+		start := time.Now()
+		defer func() { p.CompileNS += uint64(time.Since(start).Nanoseconds()) }()
+	}
 	first := len(s.items)
 	for limit := first + 384; ; {
 		if l := s.label(pc) &^ (jumpdestLabel | visitedLabel); l != 0 {
@@ -285,7 +302,7 @@ func (s *schedule) compile(pc int, eager bool) int {
 			break
 		}
 		var falls, forks bool
-		if pc, falls, forks = s.block(pc); !falls {
+		if pc, falls, forks = scheduleBlock(probe, s, pc); !falls {
 			break
 		}
 		if forks && !eager {
@@ -315,7 +332,10 @@ func inBlock(op OpCode) bool {
 // block compiles the basic block at pc. It returns the offset after the
 // block, whether control can fall through to it, and whether the block ends
 // in a conditional branch.
-func (s *schedule) block(pc int) (next int, falls, forks bool) {
+func scheduleBlock[P probeMode](probe P, s *schedule, pc int) (next int, falls, forks bool) {
+	if len(probe) != 0 {
+		probe.counters().Blocks++
+	}
 	code, table := s.code, s.table
 	head := len(s.items)
 	label := uint32(head + 1)
@@ -353,7 +373,7 @@ func (s *schedule) block(pc int) (next int, falls, forks bool) {
 		}
 	}
 	s.items[head].low, s.items[head].high, s.items[head].arg = int16(low), int16(high), uint32(gas)
-	s.fuse(ops)
+	scheduleFuse(probe, s, ops)
 	s.ops = ops
 	return pc, falls, forks
 }
@@ -425,7 +445,7 @@ func compareBranch(op OpCode) uint16 {
 
 // fuse emits the items of one block, folding constants and common
 // sequences. The longest pattern at each position wins.
-func (s *schedule) fuse(ops []pending) {
+func scheduleFuse[P probeMode](probe P, s *schedule, ops []pending) {
 	at := func(i int) OpCode {
 		if i < len(ops) && !ops[i].invalid {
 			return ops[i].op
@@ -435,15 +455,40 @@ func (s *schedule) fuse(ops []pending) {
 	// literalJumpi reports a PUSH, JUMPI pair at i.
 	literalJumpi := func(i int) bool { return i+1 < len(ops) && ops[i].literal && at(i+1) == JUMPI }
 	value := func(i int) U256 { return s.literal(&ops[i]) }
-	for i := 0; i < len(ops); {
+	for start, i := 0, 0; ; {
+		if len(probe) != 0 {
+			if i-start > 1 {
+				probe.counters().recordFusion(s, ops[start:i])
+			}
+			start = i
+		}
+		if i == len(ops) {
+			break
+		}
 		p := &ops[i]
 		op := p.op
 		switch {
 		case p.invalid:
 			s.emit(invalidOp, uint32(op))
 			i++
+		case op == MLOAD && i+2 < len(ops) && ops[i+1].literal && at(i+2) == SAR:
+			v := value(i + 1)
+			n := uint32(255)
+			if v[1]|v[2]|v[3] == 0 && v[0] < 255 {
+				n = uint32(v[0])
+			}
+			s.emit(mloadSar, n)
+			i += 3
 		case p.literal:
 			v := value(i)
+			if i+2 < len(ops) && ops[i+1].literal && (at(i+2) == RETURN || at(i+2) == REVERT) {
+				offset := value(i + 1)
+				if offset[1]|offset[2]|offset[3]|v[1]|v[2]|v[3] == 0 && offset[0] <= 0xffffffff && v[0] <= 0xffffffff {
+					s.emit(map2(at(i+2) == RETURN, returnK, revertK), uint32(v[0])).pc = uint32(offset[0])
+					i += 3
+					continue
+				}
+			}
 			small := v[1]|v[2]|v[3] == 0 && v[0] <= 0xffffffff
 			next, fused, arg := at(i+1), uint16(0), uint32(0)
 			if next == SWAP1 {
@@ -456,6 +501,9 @@ func (s *schedule) fuse(ops []pending) {
 					fused = mulK
 				case DIV:
 					fused = divK
+					if v[0] != 0 && v[1]|v[2]|v[3] == 0 {
+						fused, v = divRecipK, prepareDivisor(v[0])
+					}
 				case AND:
 					fused = andK
 				}
@@ -525,10 +573,23 @@ func (s *schedule) fuse(ops []pending) {
 				j, zero = j+1, 1
 			}
 			switch {
+			case op == DUP1 && at(i+1) == SWAP2 && (at(i+2) == MUL || at(i+2) == ADD):
+				s.emit(map2(at(i+2) == MUL, dupSwapMul, dupSwapAdd), 0)
+				i += 3
+			case at(i+1) >= DUP1 && at(i+1) <= DUP16 && (at(i+2) == LT || at(i+2) == GT || at(i+2) == EQ) && literalJumpi(i+3):
+				it := s.branch(dupCompareJumpi, value(i+3))
+				it.high, it.low, it.sub = n, int16(at(i+1)-DUP1), uint16(at(i+2))
+				if it.low == 0 {
+					it.low = n
+				}
+				i += 5
 			case literalJumpi(j):
 				it := s.branch(dupJumpi, value(j))
 				it.sub, it.high = zero, n
 				i = j + 2
+			case at(i+1) == ADD && at(i+2) == MLOAD:
+				s.emit(dupAddMload, 0).high = n
+				i += 3
 			case at(i+1) == ADD:
 				s.emit(dupAdd, 0).high = n
 				i += 2

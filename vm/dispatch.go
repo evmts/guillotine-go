@@ -15,6 +15,7 @@ import (
 type frameSlab struct {
 	heat     heatEntry // analysis state of init code, which no cache holds
 	contract Contract
+	slots    frameSlots
 	words    [1024]U256
 	stack    Stack
 	memory   Memory
@@ -64,6 +65,7 @@ func (evm *EVM) frame(c *Contract) *frameSlab {
 	f.memory.lastGasCost = 0
 	f.scope = ScopeContext{&f.memory, &f.stack, c}
 	f.pc = 0
+	f.slots.valid = 0
 	return f
 }
 
@@ -111,12 +113,12 @@ var errTier = errors.New("switch execution tier")
 // runFast drives a frame without tracing. Tier 0 and the compiled schedule
 // hand the frame to each other by returning errTier, so that a contract
 // that alternates between them cannot grow the Go stack.
-func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
+func runFast[P probeMode](probe P, evm *EVM, f *frameSlab) ([]byte, error) {
 	c := f.scope.Contract
 	heat := evm.heat(c, &f.heat)
 	c.schedule, c.jumps = nil, &heat.anchors
 	if evm.Config.Tier == Tier0 || uint64(len(c.Code)) > 1<<30 {
-		return evm.baseline(f, nil)
+		return baseline(probe, evm, f, nil)
 	}
 	// A warm contract compiles eagerly from its entry point. A cold one
 	// starts in Tier 0 and compiles only the loops that prove hot.
@@ -128,13 +130,21 @@ func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 	err := errTier
 	for compiled := eager; err == errTier; compiled = !compiled {
 		if compiled {
+			// Count a mid-frame transition or the first compiled entry when
+			// the call threshold is reached between frames.
+			if len(probe) != 0 && (!eager || heat.plan == nil) {
+				probe.counters().Promotions++
+			}
 			if heat.plan == nil {
 				heat.plan = newSchedule(c.Code, evm.table)
+				if len(probe) != 0 {
+					delete(probe.counters().names, heat.plan)
+				}
 			}
 			c.schedule = heat.plan
-			res, err = evm.scheduled(f, heat.plan.entry(int(f.pc), eager), eager)
+			res, err = scheduled(probe, evm, f, scheduleEntry(probe, heat.plan, int(f.pc), eager), eager)
 		} else {
-			res, err = evm.baseline(f, heat)
+			res, err = baseline(probe, evm, f, heat)
 		}
 	}
 	if heat == &f.heat && heat.plan != nil {
@@ -150,7 +160,7 @@ func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 // stack and gas rules, and runs the common opcodes inline against the frame
 // slab. It needs no analysis: a jump proves its own destination. A loop that
 // keeps taking back edges moves to the compiled schedule.
-func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
+func baseline[P probeMode](probe P, evm *EVM, f *frameSlab, heat *heatEntry) ([]byte, error) {
 	var (
 		c     = f.scope.Contract
 		st    = &f.stack
@@ -164,6 +174,11 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 	)
 	for pc < uint64(len(code)) {
 		op := OpCode(code[pc])
+		if len(probe) != 0 {
+			p := probe.counters()
+			p.Dispatches++
+			p.Tier0Ops++
+		}
 		rule := table[op]
 		n := int(uintptr(sp)-uintptr(base)) >> 5
 		if n < rule.minStack {
@@ -372,7 +387,7 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 					continue
 				}
 			}
-			if !c.validJumpdest((*uint256.Int)(dest)) {
+			if !validJumpdest(probe, c, (*uint256.Int)(dest)) {
 				return nil, ErrInvalidJump
 			}
 			back := dest[0] <= pc
@@ -424,7 +439,7 @@ func (m *Memory) expand(offset, n, gas uint64) (uint64, error) {
 // are written back before any code outside this loop can observe them.
 // A lazy run returns errTier at the first visit to an uncompiled jump
 // destination.
-func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
+func scheduled[P probeMode](probe P, evm *EVM, f *frameSlab, ip int, eager bool) ([]byte, error) {
 	var (
 		c       = f.scope.Contract
 		s       = c.schedule
@@ -453,6 +468,13 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 	)
 	for {
 		item = (*DispatchItem)(next)
+		if len(probe) != 0 {
+			p := probe.counters()
+			p.Dispatches++
+			if name := p.names[s][int(uintptr(next)-uintptr(items))>>4]; name != "" {
+				p.Fusions[name]++
+			}
+		}
 		next = unsafe.Add(next, 16)
 		switch item.op {
 		case blockOp:
@@ -461,7 +483,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 				// Replay the failing block one opcode at a time so that an
 				// earlier side effect or a more specific error is preserved.
 				st.data, c.Gas, f.pc = f.words[:n], gas, uint64(item.pc)
-				return evm.baseline(f, nil)
+				return baseline(probe, evm, f, nil)
 			}
 			gas -= uint64(item.arg)
 			continue
@@ -546,6 +568,19 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			continue
 		case mulK:
 			slot(sp, 1).product(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case divRecipK:
+			slot(sp, 1).divPrepared((*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
+			continue
+		case dupSwapMul, dupSwapAdd:
+			x, y := slot(sp, 1), slot(sp, 2)
+			prior := *y
+			y.set(x)
+			if item.op == dupSwapMul {
+				x.product(x, &prior)
+			} else {
+				x.sum(x, &prior)
+			}
 			continue
 		case divK:
 			slot(sp, 1).quotient(slot(sp, 1), (*U256)(unsafe.Add(words, uintptr(item.arg)*32)))
@@ -644,8 +679,11 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			a := (*uint256.Int)(slot(sp, 1))
 			a.SRsh(a, uint(item.arg))
 			continue
-		case uint16(MLOAD):
+		case dupAddMload, mloadSar, uint16(MLOAD):
 			a := slot(sp, 1)
+			if item.op == dupAddMload {
+				a.sum(a, slot(sp, int(item.high)))
+			}
 			if have := uint64(len(mem.store)); a[1]|a[2]|a[3] != 0 || a[0] >= have || have-a[0] < 32 {
 				if a[1]|a[2]|a[3] != 0 {
 					return nil, ErrGasUintOverflow
@@ -654,7 +692,18 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 					return nil, err
 				}
 			}
-			a.loadWord(unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0]))
+			addr := unsafe.Add(unsafe.Pointer(unsafe.SliceData(mem.store)), a[0])
+			if item.op == mloadSar && item.arg >= 192 {
+				top := int64(binary.BigEndian.Uint64((*[8]byte)(addr)[:]))
+				sign := uint64(top >> 63)
+				*a = U256{uint64(top >> (item.arg - 192)), sign, sign, sign}
+			} else {
+				a.loadWord(addr)
+				if item.op == mloadSar {
+					word := (*uint256.Int)(a)
+					word.SRsh(word, uint(item.arg))
+				}
+			}
 			continue
 		case mloadK:
 			if uint64(item.arg)+32 > uint64(len(mem.store)) {
@@ -755,9 +804,8 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			if flat == nil {
 				break
 			}
-			a := (*uint256.Int)(slot(sp, 1))
-			key := common.Hash(a.Bytes32())
-			value, cold := flat.load(&c.address, &key, lists)
+			i := f.slots.lookup(flat, &c.address, slot(sp, 1))
+			value, cold := flat.load(i, &c.address, lists)
 			if lists {
 				cost := params.WarmStorageReadCostEIP2929
 				if cold {
@@ -780,8 +828,9 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			if evm.readOnly {
 				return nil, ErrWriteProtection
 			}
-			key, value := common.Hash((*uint256.Int)(slot(sp, 1)).Bytes32()), common.Hash((*uint256.Int)(slot(sp, 2)).Bytes32())
-			cost, add, sub := flat.store(&c.address, &key, &value, refund)
+			i := f.slots.lookup(flat, &c.address, slot(sp, 1))
+			value := common.Hash((*uint256.Int)(slot(sp, 2)).Bytes32())
+			cost, add, sub := flat.store(i, &c.address, &value, refund)
 			if sub != 0 {
 				flat.SubRefund(sub)
 			}
@@ -793,6 +842,26 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			}
 			gas -= cost
 			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(KECCAK256):
+			offset, length := slot(sp, 1), slot(sp, 2)
+			var data []byte
+			if !length.zero() {
+				have := uint64(len(mem.store))
+				if offset[1]|offset[2]|offset[3]|length[1]|length[2]|length[3] != 0 || length[0] > have || offset[0] > have-length[0] {
+					break
+				}
+				cost := (length[0] + 31) / 32 * params.Keccak256WordGas
+				if gas < cost {
+					return nil, ErrOutOfGas
+				}
+				gas -= cost
+				data = mem.store[offset[0] : offset[0]+length[0]]
+			}
+			if err = evm.hashPreimage(data, length); err != nil {
+				return nil, err
+			}
+			sp = unsafe.Add(sp, -32)
 			continue
 		case uint16(MCOPY):
 			// Copy within the current memory size; growth takes the table entry.
@@ -812,9 +881,8 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			if flat == nil {
 				break
 			}
-			a := (*uint256.Int)(slot(sp, 1))
-			value := flat.GetTransientState(c.address, a.Bytes32())
-			slot(sp, 1).loadWord(unsafe.Pointer(&value))
+			i := f.slots.lookup(flat, &c.address, slot(sp, 1))
+			slot(sp, 1).set(&flat.entries[i].value.transient)
 			continue
 		case uint16(TSTORE):
 			if flat == nil {
@@ -823,7 +891,8 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			if evm.readOnly {
 				return nil, ErrWriteProtection
 			}
-			flat.SetTransientState(c.address, (*uint256.Int)(slot(sp, 1)).Bytes32(), (*uint256.Int)(slot(sp, 2)).Bytes32())
+			i := f.slots.lookup(flat, &c.address, slot(sp, 1))
+			flat.setTransient(i, slot(sp, 2))
 			sp = unsafe.Add(sp, -64)
 			continue
 		case uint16(JUMPI):
@@ -869,6 +938,20 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			taken = slot(sp, 1).equal(slot(sp, 2))
 			sp = unsafe.Add(sp, -64)
 			goto compare
+		case dupCompareJumpi:
+			left, right := slot(sp, int(item.low)), slot(sp, int(item.high))
+			switch OpCode(item.sub) {
+			case LT:
+				taken = left.less(right) != 0
+			case GT:
+				taken = right.less(left) != 0
+			case EQ:
+				taken = left.equal(right)
+			}
+			if !taken {
+				continue
+			}
+			goto branch
 		case dupJumpi:
 			// sub is 1 when an ISZERO precedes the branch.
 			if slot(sp, int(item.high)).zero() != (item.sub != 0) {
@@ -878,7 +961,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 		case linkOp:
 			if item.arg == 0 {
 				at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
-				n = s.entry(int(item.pc), eager)
+				n = scheduleEntry(probe, s, int(item.pc), eager)
 				s.items[at].arg = uint32(n + 1)
 				goto moved
 			}
@@ -886,6 +969,20 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			continue
 		case invalidOp:
 			return nil, &ErrInvalidOpCode{opcode: OpCode(item.arg)}
+		case returnK, revertK:
+			offset, length := uint64(item.pc), uint64(item.arg)
+			if length != 0 && offset+length > uint64(len(mem.store)) {
+				if gas, err = mem.expand(offset, length, gas); err != nil {
+					return nil, err
+				}
+			}
+			c.Gas = gas
+			out := evm.output(&f.scope, offset, length)
+			if item.op == revertK {
+				evm.returnData = out
+				return out, ErrExecutionReverted
+			}
+			return out, nil
 		case uint16(STOP):
 			c.Gas = gas
 			return nil, nil
@@ -921,7 +1018,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 			continue
 		}
 		at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
-		if n = s.target(uint64(item.pc), eager); n < 0 {
+		if n = scheduleTarget(probe, s, uint64(item.pc), eager); n < 0 {
 			f.pc = uint64(item.pc)
 			goto unresolved
 		}
@@ -943,7 +1040,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 				}
 			}
 		}
-		if n = s.target(dest[0], eager); n < 0 {
+		if n = scheduleTarget(probe, s, dest[0], eager); n < 0 {
 			f.pc = dest[0]
 			goto unresolved
 		}

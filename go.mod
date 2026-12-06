@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/ethereum/go-ethereum v1.16.9
 	github.com/holiman/uint256 v1.3.2
+	golang.org/x/sys v0.36.0
 )
 
 require (
@@ -39,6 +40,5 @@ require (
 	github.com/tklauser/numcpus v0.6.1 // indirect
 	golang.org/x/crypto v0.36.0 // indirect
 	golang.org/x/sync v0.12.0 // indirect
-	golang.org/x/sys v0.36.0 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )

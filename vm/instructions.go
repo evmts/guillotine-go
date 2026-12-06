@@ -18,6 +18,7 @@ package vm
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -232,20 +233,29 @@ func opSAR(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	offset, size := scope.Stack.pop(), scope.Stack.peek()
 	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
+	return nil, evm.hashPreimage(data, (*U256)(size))
+}
 
-	evm.hasher.Reset()
-	if _, err := evm.hasher.Write(data); err != nil {
-		return nil, err
-	}
-	if _, err := evm.hasher.Read(evm.hasherBuf[:]); err != nil {
-		return nil, err
+func (evm *EVM) hashPreimage(data []byte, result *U256) error {
+	switch {
+	case len(data) == 0:
+		evm.hasherBuf = types.EmptyCodeHash
+	case fixedKeccak(data, &evm.hasherBuf):
+	default:
+		evm.sponge().Reset()
+		if _, err := evm.hasher.Write(data); err != nil {
+			return err
+		}
+		if _, err := evm.hasher.Read(evm.hasherBuf[:]); err != nil {
+			return err
+		}
 	}
 
 	if evm.Config.EnablePreimageRecording {
 		evm.StateDB.AddPreimage(evm.hasherBuf, data)
 	}
-	size.SetBytes(evm.hasherBuf[:])
-	return nil, nil
+	result.loadWord(unsafe.Pointer(&evm.hasherBuf))
+	return nil
 }
 
 func opAddress(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
@@ -835,26 +845,18 @@ func opDelegateCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 }
 
 func opStaticCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	// Pop gas. The actual gas is in evm.callGasTemp.
+	// The stack rule and memory gas calculator have validated all six operands.
 	stack := scope.Stack
-	// We use it as a temporary value
-	temp := stack.pop()
-	gas := evm.callGasTemp
-	// Pop other call parameters.
-	addr, inOffset, inSize, retOffset, retSize := stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop()
-	toAddr := common.Address(addr.Bytes20())
-	// Get arguments from the memory.
-	args := scope.Memory.GetPtr(inOffset.Uint64(), inSize.Uint64())
-
-	ret, returnGas, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, gas)
-	if err != nil {
-		temp.Clear()
-	} else {
-		temp.SetOne()
-	}
-	stack.push(&temp)
+	base := len(stack.data) - 6
+	args := stack.data[base:]
+	retSize, retOffset := args[0][0], args[1][0]
+	input := scope.Memory.GetPtr(args[3][0], args[2][0])
+	to := common.Address((*uint256.Int)(&args[4]).Bytes20())
+	ret, returnGas, err := evm.StaticCall(scope.Contract.Address(), to, input, evm.callGasTemp)
+	stack.data = stack.data[:base+1]
+	stack.data[base] = flag(err == nil)
 	if err == nil || err == ErrExecutionReverted {
-		scope.Memory.Set(retOffset.Uint64(), retSize.Uint64(), ret)
+		scope.Memory.Set(retOffset, retSize, ret)
 	}
 
 	scope.Contract.RefundGas(returnGas, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
@@ -950,14 +952,7 @@ func makeLog(size int) executionFunc {
 		stack := scope.Stack
 		mStart, mSize := stack.pop(), stack.pop()
 		if state, ok := evm.StateDB.(*FlatState); ok && state.buffered && evm.Config.Tracer == nil {
-			record := logRecord{address: scope.Contract.Address(), block: evm.Context.BlockNumber.Uint64(), count: uint8(size), start: len(state.logData)}
-			for i := 0; i < size; i++ {
-				word := stack.pop()
-				record.topics[i] = word.Bytes32()
-			}
-			state.logData = append(state.logData, scope.Memory.GetPtr(mStart.Uint64(), mSize.Uint64())...)
-			record.end = len(state.logData)
-			state.logs = append(state.logs, record)
+			state.appendLog(scope.Contract.Address(), evm.Context.BlockNumber.Uint64(), stack, size, scope.Memory.GetPtr(mStart.Uint64(), mSize.Uint64()))
 			return nil, nil
 		}
 		topics := make([]common.Hash, size)

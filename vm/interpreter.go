@@ -28,6 +28,9 @@ import (
 // Config are the configuration options for the Interpreter
 type Config struct {
 	Tier Tier
+	// OnStep observes the unmodified frame before dynamic gas, refunds or
+	// memory expansion. Set Tracer to enable instruction-at-a-time execution.
+	OnStep func(pc, gas, staticGas uint64, op OpCode, undefined bool, scope *ScopeContext, depth int)
 	// Cache may be reused across sequential transactions on the same goroutine.
 	Cache                   *CodeCache
 	Tracer                  *tracing.Hooks
@@ -120,7 +123,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	// A reused Contract may carry analysis of an earlier run.
 	contract.schedule, contract.jumps = nil, nil
 	if evm.Config.Tracer == nil && !evm.chainRules.IsEIP4762 && len(evm.Config.ExtraEips) == 0 {
-		ret, err = evm.runFast(slab)
+		ret, err = runFast(silent{}, evm, slab)
 		slab.scope.Contract = nil
 		if protect {
 			evm.readOnly = false
@@ -135,6 +138,10 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		}
 		evm.depth--
 	}()
+
+	if evm.profile != nil {
+		return runFast(observed{evm.profile}, evm, slab)
+	}
 
 	var (
 		op          OpCode     // current opcode
@@ -196,6 +203,9 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		op = contract.GetOp(pc)
 		operation := jumpTable[op]
 		cost = operation.constantGas // For tracing
+		if evm.Config.OnStep != nil && pc < uint64(len(contract.Code)) {
+			evm.Config.OnStep(pc, gasCopy, cost, op, operation.undefined, callContext, evm.depth)
+		}
 		// Validate stack
 		if sLen := stack.len(); sLen < operation.minStack {
 			return nil, &ErrStackUnderflow{stackLen: sLen, required: operation.minStack}

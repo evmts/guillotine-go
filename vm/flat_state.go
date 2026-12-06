@@ -5,14 +5,15 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"math/rand/v2"
-	"sort"
 	"sync"
 	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
@@ -24,19 +25,23 @@ import (
 // contract code until a mutation or a rollback invalidates the cache.
 type FlatState struct {
 	StateDB
-	buffered    bool
-	secret      [5]uint64
-	buckets     []uint32
-	entries     []slotEntry
-	undo        []slotUndo
-	checkpoints []checkpoint
-	logs        []logRecord
-	logData     []byte
-	published   int
+	buffered       bool
+	secret         [5]uint64
+	buckets        []uint32
+	entries        []slotEntry
+	undo           []slotUndo
+	checkpoints    []checkpoint
+	logs           []logRecord
+	logData        []byte
+	published      int
+	accountChanges uint64
+	debit, credit  cleanBalance
 	// epoch advances at every snapshot and rollback.
 	epoch uint64
-	// One plus the index of the most recent address and slot entries.
-	lastAddress, lastSlot int
+	// Memo entries hold one plus a stable dense index.
+	lastAddress  int
+	slotMemo     [64]int
+	materialized int // checkpoints with an underlying trie-backend revision
 	// Active precompiles below 0x200 are warm without a table entry. The
 	// bitmap is rebuilt only when the list passed to Prepare changes.
 	precompiles [8]uint64
@@ -50,8 +55,9 @@ type slotKey struct {
 	addressOnly bool
 }
 type slotValue struct {
-	current, original, transient common.Hash
-	warm, loaded, dirty          bool
+	current, original   common.Hash
+	transient           U256
+	warm, loaded, dirty bool
 }
 type slotEntry struct {
 	key   slotKey
@@ -64,13 +70,56 @@ type slotUndo struct {
 	index int
 	prev  slotValue
 }
-type checkpoint struct{ snapshot, undo, logs, data, published int }
+type checkpoint struct {
+	snapshot, undo, logs, data, published int
+	accountChanges, epoch                 uint64
+}
+type cleanBalance struct {
+	addr  common.Address
+	value uint256.Int
+	valid bool
+}
+
+func (s *FlatState) changeAccount() {
+	s.accountChanges++
+	s.debit.valid, s.credit.valid = false, false
+}
+
 type logRecord struct {
-	address    common.Address
-	topics     [4]common.Hash
-	count      uint8
 	block      uint64
 	start, end int
+}
+
+// appendRLPHeader appends the string (0x80) or list (0xc0) length prefix.
+func appendRLPHeader(dst []byte, tag byte, n int) []byte {
+	if n < 56 {
+		return append(dst, tag+byte(n))
+	}
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(n))
+	width := (bits.Len(uint(n)) + 7) / 8
+	return append(append(dst, tag+55+byte(width)), length[8-width:]...)
+}
+
+// appendLog encodes [address, topics, data] straight into the transaction
+// buffer. Rollback truncates it and only committed receipts need Go objects.
+func (s *FlatState) appendLog(address common.Address, block uint64, stack *Stack, topics int, data []byte) {
+	start := len(s.logData)
+	topicsSize := uint64(topics * 33)
+	payload := uint64(21) + rlp.ListSize(topicsSize) + rlp.BytesSize(data)
+	buf := appendRLPHeader(s.logData, 0xc0, int(payload))
+	buf = append(append(buf, 0x94), address[:]...)
+	buf = appendRLPHeader(buf, 0xc0, int(topicsSize))
+	for i := 0; i < topics; i++ {
+		word := stack.pop()
+		topic := word.Bytes32()
+		buf = append(append(buf, 0xa0), topic[:]...)
+	}
+	if len(data) != 1 || data[0] >= 0x80 {
+		buf = appendRLPHeader(buf, 0x80, len(data))
+	}
+	s.logData = append(buf, data...)
+	s.logs = append(s.logs, logRecord{block, start, len(s.logData)})
 }
 
 // codeCache maps an address to its code, including the empty code of an
@@ -128,6 +177,7 @@ func (s *FlatState) flush() {
 	for i := range s.entries {
 		e := &s.entries[i]
 		if e.value.dirty {
+			s.beforeBackendWrite()
 			s.StateDB.SetState(e.key.address, e.key.key, e.value.current)
 		}
 	}
@@ -137,11 +187,18 @@ func (s *FlatState) flush() {
 func (s *FlatState) publishLogs() {
 	for ; s.published < len(s.logs); s.published++ {
 		r := &s.logs[s.published]
-		s.StateDB.AddLog(&types.Log{Address: r.address, BlockNumber: r.block, Topics: append([]common.Hash(nil), r.topics[:r.count]...), Data: append([]byte(nil), s.logData[r.start:r.end]...)})
+		s.beforeBackendWrite()
+		var log types.Log
+		if err := rlp.DecodeBytes(s.logData[r.start:r.end], &log); err != nil {
+			panic(err) // appendLog is the sole producer.
+		}
+		log.BlockNumber = r.block
+		s.StateDB.AddLog(&log)
 	}
 }
 func (s *FlatState) AddLog(log *types.Log) {
 	s.publishLogs()
+	s.beforeBackendWrite()
 	s.StateDB.AddLog(log)
 }
 func sameAddress(a, b *common.Address) bool {
@@ -183,7 +240,7 @@ func (s *FlatState) bucket(k *slotKey) int {
 	return i
 }
 func (s *FlatState) index(k *slotKey) int {
-	last := &s.lastSlot
+	last := &s.slotMemo[(k.key[31]^k.address[19])&63]
 	if k.addressOnly {
 		last = &s.lastAddress
 	}
@@ -214,23 +271,80 @@ func (s *FlatState) save(i int) {
 		}
 	}
 }
-func (s *FlatState) Snapshot() int {
-	id := s.StateDB.Snapshot()
+
+// A clean call only needs the local journal. Realize outstanding backend
+// revisions in nesting order before the first write that can reach the trie.
+func (s *FlatState) beforeBackendWrite() {
+	for s.materialized < len(s.checkpoints) {
+		s.checkpoints[s.materialized].snapshot = s.StateDB.Snapshot()
+		s.materialized++
+	}
+}
+func (s *FlatState) beginCall() int {
+	i := len(s.checkpoints)
 	s.epoch++
-	s.checkpoints = append(s.checkpoints, checkpoint{id, len(s.undo), len(s.logs), len(s.logData), s.published})
-	return id
+	s.checkpoints = append(s.checkpoints, checkpoint{-1, len(s.undo), len(s.logs), len(s.logData), s.published, s.accountChanges, s.epoch})
+	return i
+}
+func (s *FlatState) finishCall(i int) {
+	s.checkpoints = s.checkpoints[:i]
+	s.materialized = min(s.materialized, i)
+	if i == 0 {
+		s.undo = s.undo[:0]
+	}
+}
+
+// JournalRevision identifies a rollback point for writes through one
+// FlatState. A revision expires when it or an ancestor is reverted.
+type JournalRevision struct {
+	state *FlatState
+	index int
+	epoch uint64
+}
+
+// JournalSnapshot defers the backend snapshot for a buffered simulation.
+func (s *FlatState) JournalSnapshot() JournalRevision {
+	i := s.beginCall()
+	if !s.buffered {
+		s.beforeBackendWrite()
+	}
+	return JournalRevision{s, i, s.epoch}
+}
+
+func (r JournalRevision) Revert() {
+	if r.index >= len(r.state.checkpoints) || r.state.checkpoints[r.index].epoch != r.epoch {
+		panic("expired flat state revision")
+	}
+	r.state.revertCall(r.index)
+}
+func (s *FlatState) Snapshot() int {
+	i := s.beginCall()
+	s.beforeBackendWrite()
+	return s.checkpoints[i].snapshot
 }
 func (s *FlatState) RevertToSnapshot(id int) {
-	i := sort.Search(len(s.checkpoints), func(i int) bool { return s.checkpoints[i].snapshot >= id })
-	if i == len(s.checkpoints) || s.checkpoints[i].snapshot != id {
-		panic("unknown flat state snapshot")
+	for i := s.materialized - 1; i >= 0; i-- {
+		if s.checkpoints[i].snapshot == id {
+			s.revertCall(i)
+			s.changeAccount()
+			return
+		}
 	}
-	s.StateDB.RevertToSnapshot(id)
+	panic("unknown flat state snapshot")
+}
+func (s *FlatState) revertCall(i int) {
+	if i < s.materialized {
+		s.StateDB.RevertToSnapshot(s.checkpoints[i].snapshot)
+		s.materialized = i
+	}
 	s.epoch++
 	if s.code.mutated {
 		s.dropCode()
 	}
 	mark := s.checkpoints[i]
+	if mark.accountChanges != s.accountChanges {
+		s.changeAccount()
+	}
 	s.logs = s.logs[:mark.logs]
 	s.logData = s.logData[:mark.data]
 	s.published = mark.published
@@ -252,9 +366,11 @@ func (s *FlatState) reset() {
 	s.entries = s.entries[:0]
 	s.undo = s.undo[:0]
 	s.checkpoints = s.checkpoints[:0]
-	s.lastAddress, s.lastSlot = 0, 0
+	s.lastAddress, s.materialized = 0, 0
+	clear(s.slotMemo[:])
 }
 func (s *FlatState) Finalise(deleteEmpty bool) {
+	s.changeAccount()
 	s.flush()
 	s.publishLogs()
 	s.StateDB.Finalise(deleteEmpty)
@@ -355,13 +471,18 @@ func (s *FlatState) SlotInAccessList(a common.Address, k common.Hash) (bool, boo
 }
 func (s *FlatState) GetTransientState(a common.Address, k common.Hash) common.Hash {
 	i := s.index(&slotKey{address: a, key: k})
-	return s.entries[i].value.transient
+	return (*uint256.Int)(&s.entries[i].value.transient).Bytes32()
 }
 func (s *FlatState) SetTransientState(a common.Address, k, v common.Hash) {
 	i := s.index(&slotKey{address: a, key: k})
-	if s.entries[i].value.transient != v {
+	var word U256
+	word.loadWord(unsafe.Pointer(&v))
+	s.setTransient(i, &word)
+}
+func (s *FlatState) setTransient(i int, v *U256) {
+	if !s.entries[i].value.transient.equal(v) {
 		s.save(i)
-		s.entries[i].value.transient = v
+		s.entries[i].value.transient.set(v)
 	}
 }
 func (s *FlatState) storage(a common.Address, k common.Hash) int {
@@ -375,10 +496,31 @@ func (s *FlatState) storage(a common.Address, k common.Hash) int {
 	return i
 }
 
+// A frame's address is constant and dense indices survive child reverts
+// and table growth. For short keys a local memo needs no key comparison.
+type frameSlots struct {
+	valid   uint64
+	indices [64]uint32
+}
+
+func (memo *frameSlots) lookup(s *FlatState, addr *common.Address, key *U256) int {
+	if key[1]|key[2]|key[3] == 0 && key[0] < 64 {
+		bit := uint64(1) << key[0]
+		if memo.valid&bit != 0 {
+			return int(memo.indices[key[0]])
+		}
+		i := s.index(&slotKey{address: *addr, key: (*uint256.Int)(key).Bytes32()})
+		memo.indices[key[0]] = uint32(i)
+		memo.valid |= bit
+		return i
+	}
+	return s.index(&slotKey{address: *addr, key: (*uint256.Int)(key).Bytes32()})
+}
+
 // load reads a slot for SLOAD with one table lookup and reports whether the
 // slot was cold. With access lists active it also warms the slot.
-func (s *FlatState) load(a *common.Address, k *common.Hash, lists bool) (common.Hash, bool) {
-	i := s.index(&slotKey{address: *a, key: *k})
+func (s *FlatState) load(i int, a *common.Address, lists bool) (common.Hash, bool) {
+	k := &s.entries[i].key.key
 	cold := !s.entries[i].value.warm
 	if cold && lists {
 		s.AddAddressToAccessList(*a)
@@ -404,8 +546,8 @@ func (s *FlatState) slot(a common.Address, k common.Hash) (current, original com
 // store performs an SSTORE priced by EIP-2929 with one table lookup. It
 // returns the gas cost and the refund counter changes; the caller applies
 // the subtraction before the addition.
-func (s *FlatState) store(a *common.Address, k, v *common.Hash, clearingRefund uint64) (cost, add, sub uint64) {
-	i := s.index(&slotKey{address: *a, key: *k})
+func (s *FlatState) store(i int, a *common.Address, v *common.Hash, clearingRefund uint64) (cost, add, sub uint64) {
+	k := &s.entries[i].key.key
 	if !s.entries[i].value.warm {
 		s.AddAddressToAccessList(*a)
 	}
@@ -424,6 +566,7 @@ func (s *FlatState) store(a *common.Address, k, v *common.Hash, clearingRefund u
 		if s.buffered {
 			e.dirty = true
 		} else {
+			s.beforeBackendWrite()
 			s.StateDB.SetState(*a, *k, *v)
 		}
 		e.current = *v
@@ -447,6 +590,7 @@ func (s *FlatState) SetState(a common.Address, k, v common.Hash) common.Hash {
 		if s.buffered {
 			s.entries[i].value.dirty = true
 		} else {
+			s.beforeBackendWrite()
 			s.StateDB.SetState(a, k, v)
 		}
 		s.entries[i].value.current = v
@@ -477,6 +621,8 @@ func (s *FlatState) dropCode() {
 
 // mutateCode precedes every change to an account's code or existence.
 func (s *FlatState) mutateCode() {
+	s.changeAccount()
+	s.beforeBackendWrite()
 	s.code.mutated = true
 	s.dropCode()
 }
@@ -547,4 +693,56 @@ func (s *FlatState) SelfDestruct(a common.Address) uint256.Int {
 func (s *FlatState) SelfDestruct6780(a common.Address) (uint256.Int, bool) {
 	s.mutateCode()
 	return s.StateDB.SelfDestruct6780(a)
+}
+
+// A successful zero debit proves existence. A zero credit to a nonempty
+// account also has no touch to journal. Cache the returned balance for
+// repeated calls until an account mutation, its rollback or finalisation.
+func (s *FlatState) Exist(a common.Address) bool {
+	return s.credit.valid && s.credit.addr == a || s.debit.valid && s.debit.addr == a || s.StateDB.Exist(a)
+}
+func (s *FlatState) AddBalance(a common.Address, v *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {
+	if s.buffered && v.IsZero() {
+		if s.credit.valid && s.credit.addr == a {
+			return s.credit.value
+		}
+		if db, ok := s.StateDB.(*state.StateDB); ok && !db.Empty(a) {
+			s.credit = cleanBalance{a, *db.GetBalance(a), true}
+			return s.credit.value
+		}
+	}
+	s.changeAccount()
+	s.beforeBackendWrite()
+	return s.StateDB.AddBalance(a, v, reason)
+}
+func (s *FlatState) SubBalance(a common.Address, v *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {
+	if s.buffered && v.IsZero() {
+		if s.debit.valid && s.debit.addr == a {
+			return s.debit.value
+		}
+		if db, ok := s.StateDB.(*state.StateDB); ok && db.Exist(a) {
+			s.debit = cleanBalance{a, *db.GetBalance(a), true}
+			return s.debit.value
+		}
+	}
+	s.changeAccount()
+	s.beforeBackendWrite()
+	return s.StateDB.SubBalance(a, v, reason)
+}
+func (s *FlatState) SetNonce(a common.Address, n uint64, reason tracing.NonceChangeReason) {
+	s.changeAccount()
+	s.beforeBackendWrite()
+	s.StateDB.SetNonce(a, n, reason)
+}
+func (s *FlatState) AddPreimage(hash common.Hash, data []byte) {
+	s.beforeBackendWrite()
+	s.StateDB.AddPreimage(hash, data)
+}
+func (s *FlatState) AddRefund(v uint64) {
+	s.beforeBackendWrite()
+	s.StateDB.AddRefund(v)
+}
+func (s *FlatState) SubRefund(v uint64) {
+	s.beforeBackendWrite()
+	s.StateDB.SubRefund(v)
 }

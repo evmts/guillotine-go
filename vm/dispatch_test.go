@@ -31,6 +31,14 @@ func TestWordArithmetic(t *testing.T) {
 		q, rem := new(big.Int), new(big.Int)
 		if b.Sign() != 0 {
 			q.QuoRem(a, b, rem)
+			if y[1]|y[2]|y[3] == 0 {
+				d := prepareDivisor(y[0])
+				z := x
+				z.divPrepared(&d)
+				if (*uint256.Int)(&z).ToBig().Cmp(q) != 0 {
+					t.Fatalf("prepared division %x / %x = %x, want %x", x, y, z, q)
+				}
+			}
 		}
 		for _, v := range []struct {
 			got  U256
@@ -98,15 +106,18 @@ func TestMemoryFusions(t *testing.T) {
 		ops []byte
 		tag uint16
 	}{
-		{[]byte{0x80, 0x01, 0x51}, dupAdd},
-		{[]byte{0x51, 0x60, 0x04, 0x1d}, sarK},
+		{[]byte{0x80, 0x01, 0x51}, dupAddMload},
+		{[]byte{0x51, 0x60, 0x04, 0x1d}, mloadSar},
 		{append(append([]byte{0x73}, bytes.Repeat([]byte{0xff}, 20)...), 0x16), andK},
 		{[]byte{0x60, 0x40, 0x51, 0x01}, mloadK},
-		{[]byte{0x60, 0x07, 0x90, 0x04}, divK},
+		{[]byte{0x60, 0x07, 0x90, 0x04}, divRecipK},
 		{[]byte{0x60, 0x07, 0x90, 0x03}, subK},
 		{[]byte{0x80, 0x15, 0x61, 0x00, 0x00, 0x57}, dupJumpi},
 		{[]byte{0x80, 0x10, 0x15, 0x61, 0x00, 0x00, 0x57}, ltJumpi},
 		{[]byte{0x80, 0x91, 0x50}, swapPop},
+		{[]byte{0x80, 0x91, 0x02}, dupSwapMul},
+		{[]byte{0x80, 0x91, 0x01}, dupSwapAdd},
+		{[]byte{0x80, 0x81, 0x10, 0x60, 0, 0x57}, dupCompareJumpi},
 	}
 	for _, tc := range patterns {
 		// Store 0x80 at word zero, leave an offset on the stack, apply the
@@ -114,7 +125,7 @@ func TestMemoryFusions(t *testing.T) {
 		code := append([]byte{0x60, 0x80, 0x5f, 0x52, 0x5f, 0x5b}, tc.ops...)
 		code = append(code, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3)
 		sched := newSchedule(code, &osakaInstructionSet)
-		sched.entry(0, true)
+		scheduleEntry(silent{}, sched, 0, true)
 		found := false
 		for _, it := range sched.items {
 			found = found || it.op == tc.tag

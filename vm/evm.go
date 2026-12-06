@@ -93,6 +93,7 @@ type EVM struct {
 	// highPrecompiles is set when a custom precompile sits at 0x200 or above,
 	// which rules out the address prefix test in front of the map.
 	highPrecompiles bool
+	profile         *DispatchProfile
 	cache           CodeCache
 	frames          []*frameSlab
 
@@ -114,8 +115,6 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 		Config:      config,
 		chainConfig: chainConfig,
 		chainRules:  chainConfig.Rules(blockCtx.BlockNumber, blockCtx.Random != nil, blockCtx.Time),
-
-		hasher: crypto.NewKeccakState(),
 	}
 	evm.precompiles = activePrecompiledContracts(evm.chainRules)
 
@@ -206,6 +205,26 @@ func isSystemCall(caller common.Address) bool {
 	return caller == params.SystemAddress
 }
 
+// Call checkpoints use a dense index on buffered state. Other StateDB
+// implementations retain their native snapshot semantics.
+func (evm *EVM) callCheckpoint() int {
+	if s, ok := evm.StateDB.(*FlatState); ok && s.buffered {
+		return ^s.beginCall()
+	}
+	return evm.StateDB.Snapshot()
+}
+func (evm *EVM) finishCall(mark int, failed bool) {
+	if s, ok := evm.StateDB.(*FlatState); ok && s.buffered {
+		if failed {
+			s.revertCall(^mark)
+		} else {
+			s.finishCall(^mark)
+		}
+	} else if failed {
+		evm.StateDB.RevertToSnapshot(mark)
+	}
+}
+
 // Call executes the contract associated with the addr with the given input as
 // parameters. It also handles any necessary value transfer required and takse
 // the necessary steps to create accounts and reverses the state in case of an
@@ -226,7 +245,7 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	if !value.IsZero() && !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return nil, gas, ErrInsufficientBalance
 	}
-	snapshot := evm.StateDB.Snapshot()
+	snapshot := evm.callCheckpoint()
 	p, isPrecompile := evm.precompile(addr)
 
 	if !evm.StateDB.Exist(addr) {
@@ -240,14 +259,14 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 			// Thus, only pay for the creation of the code hash leaf here.
 			wgas := evm.AccessEvents.CodeHashGas(addr, true, gas, false)
 			if gas < wgas {
-				evm.StateDB.RevertToSnapshot(snapshot)
+				evm.finishCall(snapshot, true)
 				return nil, 0, ErrOutOfGas
 			}
 			gas -= wgas
 		}
 
 		if !isPrecompile && evm.chainRules.IsEIP158 && value.IsZero() {
-			// Calling a non-existing account, don't do anything.
+			evm.finishCall(snapshot, false)
 			return nil, gas, nil
 		}
 		evm.StateDB.CreateAccount(addr)
@@ -273,18 +292,13 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	// When an error was returned by the EVM or when setting the creation code
 	// above we revert to the snapshot and consume any gas remaining. Additionally,
 	// when we're in homestead this also counts for code storage gas errors.
-	if err != nil {
-		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-				evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
-			}
-
-			gas = 0
+	evm.finishCall(snapshot, err != nil)
+	if err != nil && err != ErrExecutionReverted {
+		if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+			evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
 		}
-		// TODO: consider clearing up unused snapshots:
-		//} else {
-		//	evm.StateDB.DiscardSnapshot(snapshot)
+
+		gas = 0
 	}
 	return ret, gas, err
 }
@@ -315,7 +329,7 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 	if !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return nil, gas, ErrInsufficientBalance
 	}
-	var snapshot = evm.StateDB.Snapshot()
+	var snapshot = evm.callCheckpoint()
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
@@ -329,14 +343,12 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 		ret, err = evm.Run(contract, input, false)
 		gas = contract.Gas
 	}
-	if err != nil {
-		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-				evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
-			}
-			gas = 0
+	evm.finishCall(snapshot, err != nil)
+	if err != nil && err != ErrExecutionReverted {
+		if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+			evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
 		}
+		gas = 0
 	}
 	return ret, gas, err
 }
@@ -359,7 +371,7 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 	if evm.depth > int(params.CallCreateDepth) {
 		return nil, gas, ErrDepth
 	}
-	var snapshot = evm.StateDB.Snapshot()
+	var snapshot = evm.callCheckpoint()
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
@@ -374,14 +386,12 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 		ret, err = evm.Run(contract, input, false)
 		gas = contract.Gas
 	}
-	if err != nil {
-		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-				evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
-			}
-			gas = 0
+	evm.finishCall(snapshot, err != nil)
+	if err != nil && err != ErrExecutionReverted {
+		if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+			evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
 		}
+		gas = 0
 	}
 	return ret, gas, err
 }
@@ -402,12 +412,7 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	if evm.depth > int(params.CallCreateDepth) {
 		return nil, gas, ErrDepth
 	}
-	// We take a snapshot here. This is a bit counter-intuitive, and could probably be skipped.
-	// However, even a staticcall is considered a 'touch'. On mainnet, static calls were introduced
-	// after all empty accounts were deleted, so this is not required. However, if we omit this,
-	// then certain tests start failing; stRevertTest/RevertPrecompiledTouchExactOOG.json.
-	// We could change this, but for now it's left for legacy reasons
-	var snapshot = evm.StateDB.Snapshot()
+	snapshot := evm.callCheckpoint()
 
 	// We do an AddBalance of zero here, just in order to trigger a touch.
 	// This doesn't matter on Mainnet, where all empties are gone at the time of Byzantium,
@@ -433,15 +438,13 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 		ret, err = evm.Run(contract, input, true)
 		gas = contract.Gas
 	}
-	if err != nil {
-		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-				evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
-			}
-
-			gas = 0
+	evm.finishCall(snapshot, err != nil)
+	if err != nil && err != ErrExecutionReverted {
+		if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+			evm.Config.Tracer.OnGasChange(gas, 0, tracing.GasChangeCallFailedExecution)
 		}
+
+		gas = 0
 	}
 	return ret, gas, err
 }
@@ -597,12 +600,19 @@ func (evm *EVM) Create(caller common.Address, code []byte, gas uint64, value *ui
 	return evm.create(caller, code, gas, value, contractAddr, CREATE)
 }
 
+func (evm *EVM) sponge() crypto.KeccakState {
+	if evm.hasher == nil {
+		evm.hasher = crypto.NewKeccakState()
+	}
+	return evm.hasher
+}
+
 // Create2 creates a new contract using code as deployment code.
 //
 // The different between Create2 with Create is Create2 uses keccak256(0xff ++ msg.sender ++ salt ++ keccak256(init_code))[12:]
 // instead of the usual sender-and-nonce-hash as the address where the contract is initialized at.
 func (evm *EVM) Create2(caller common.Address, code []byte, gas uint64, endowment *uint256.Int, salt *uint256.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
-	inithash := crypto.HashData(evm.hasher, code)
+	inithash := crypto.HashData(evm.sponge(), code)
 	contractAddr = crypto.CreateAddress2(caller, salt.Bytes32(), inithash[:])
 	return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
 }
