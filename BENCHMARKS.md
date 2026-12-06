@@ -1,109 +1,156 @@
 # Cloudflare benchmarks
 
-The optimized build was **2.11× faster cold** and **1.40× faster warm** than milestone 3 by geometric mean of paired workload medians. It improved 43 of 45 cold medians and 41 of 45 warm medians. Across the same workloads, the geometric-mean Go execution time was 6.24× Zig’s cold time and 4.02× Zig’s warm time.
+Guillotine Go now runs the 45-workload corpus at **1.93× Zig Guillotine's time cold and 1.72× warm**, down from 6.02× and 3.51× for the previous release. By geometric mean of paired workload medians it is **3.12× faster cold and 2.04× faster warm** than that release.
 
-Both Go binaries matched Zig on success, gas and output bytes in every row. The table measures the optimized execution and sampling paths before the final CLI change to report failed preflights. Job `ce4e8a2f71cbafe0933f90d4` then verified all 90 successful comparisons again and matched the Zig failure record for a reverting workload. The release run also passed the 66,652 Frontier–Osaka state-test post cases in all three execution modes.
+One Cloudflare job produced every number in the summary and the timing table: `06c3210dd3f8e27152240521`. It checked `gofmt`, then ran `go vet`, the unit tests, the race tests for `vm`, all 66,652 Frontier–Osaka state-test post cases in each of the three execution modes, and three interleaved timing rounds. All three rounds matched Zig on success, gas and output bytes for 90 of 90 workload and mode pairs. The new build was faster than the previous release in 42 of 45 cold medians and 43 of 45 warm medians. The five exceptions are four precompile medians and cold `loop_keccak_unique`, whose time is spent inside the same cryptographic code in both builds.
+
+```
+Go time / Zig time, geometric mean over 45 workloads (lower is better)
+
+cold  before  ████████████████████████████████████████████████████████████   6.02
+cold  after   ███████████████████                                            1.93
+warm  before  ███████████████████████████████████                            3.51
+warm  after   █████████████████                                              1.72
+              0         1         2         3         4         5         6
+
+Workloads within 2× of Zig:   cold 7 → 26 of 45    warm 12 → 32 of 45
+Workloads beyond 3× of Zig:   cold 36 → 5 of 45    warm 28 → 4 of 45
+```
+
+[PERF_REVIEW.md](PERF_REVIEW.md) holds the profile-backed diagnosis behind each change and the list of what remains.
 
 ## Method
 
-Cloudflare job `b2b11673a7663716614526cb` used four AMD EPYC vCPUs, Linux amd64 and Go 1.27.4. Each median below covers 15 timed samples following five requested warmups. The Zig runner applies its own slow-workload warmup cap. The comparison script ran Zig, optimized Go and baseline Go sequentially in the same container for each workload and mode. Relative timings vary between container allocations.
+The job used four AMD EPYC vCPUs, Linux amd64 and Go 1.27.4. Each round ran Zig, the new build and the previous release back to back for every workload and mode, so all three saw the same machine conditions. Each run took 15 timed samples after five requested warmups; the Zig runner applies its own slow-workload warmup cap. The table reports the median over three rounds of the per-run median. Absolute times vary between container allocations. Ratios within one job are the comparable figures.
 
-The baseline is the milestone 3 binary from `baf53084`, built with the default amd64 target and no PGO profile. Its SHA-256 is `6af3d471bb72cbe481ba0f1b988cdb9ee7197f6c5b25d90c105c3dc1c7e52d6e`. The optimized build uses `GOAMD64=v3` and the checked-in CPU profile trained on eight of the 45 comparison workloads. The speedups include both code and compiler changes.
+"Before" is commit `8a73b4f0`, built in the same job from its own source tree with its own profile and `GOAMD64=v3`. Its SHA-256 is `5e6377cb157ecfaac6cdef3f5792ab01b08b64e6c460f0a63febdbf8d38d22b7`. "After" is this commit with the retrained profile and `GOAMD64=v3`. Its SHA-256 is `5debeafc561f2168d6ab35b506a0e1aaad74ae7f21fc6c6cdd24669cea446498`.
 
-Cold samples create a new VM and code cache, with process-level scratch storage and crypto initialization reusable. Warm samples reuse the VM, bytecode schedules and frame slabs. Both time the call and state rollback. JSON parsing and initial trie construction happen outside the sample.
+Cold samples create a new VM, code cache and state wrapper. Frame slabs, flat-state tables and schedule buffers come from process-level pools, emptied before reuse; no analysis survives between samples. Warm samples reuse the VM, its compiled schedules and its code cache. Both time the call and the state rollback. JSON parsing and initial trie construction happen outside the sample.
 
 ## Median wall time in nanoseconds
 
-| Workload | M3 cold | Final cold | Zig cold | M3 warm | Final warm | Zig warm |
+| Workload | Before cold | After cold | Zig cold | Before warm | After warm | Zig warm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | 273,396,723 | 223,616,940 | 45,315,648 | 232,973,938 | 188,602,221 | 36,986,032 |
-| `erc20_transfer` | 32,717,588 | 23,330,660 | 6,338,805 | 27,004,193 | 17,301,624 | 5,684,505 |
-| `hash_10k` | 12,049,330 | 9,863,088 | 3,626,683 | 9,665,528 | 8,270,758 | 3,392,542 |
-| `fibonacci` | 237,061 | 148,220 | 14,720 | 165,370 | 111,860 | 16,530 |
-| `factorial` | 234,610 | 152,810 | 18,660 | 198,350 | 147,900 | 12,160 |
-| `bswap64` | 24,980 | 10,320 | 1,190 | 5,990 | 3,860 | 1,071 |
-| `counter` | 24,240 | 12,400 | 980 | 6,250 | 3,440 | 731 |
-| `weth` | 35,120 | 21,070 | 2,560 | 13,470 | 8,040 | 3,270 |
-| `usdc_proxy` | 89,060 | 14,549 | 1,190 | 7,840 | 6,180 | 640 |
-| `fiat_token` | 22,550 | 9,460 | 880 | 4,909 | 2,840 | 610 |
-| `uniswap_v2_pair` | 24,960 | 13,120 | 1,060 | 6,470 | 3,420 | 650 |
-| `uniswap_v3_pool` | 800,541 | 117,241 | 20,580 | 68,760 | 53,950 | 10,609 |
-| `seaport` | 27,990 | 13,831 | 1,200 | 7,560 | 3,520 | 920 |
-| `curve_stableswap` | 437,730 | 336,980 | 57,980 | 329,231 | 188,440 | 36,890 |
-| `burntpix` | 215,836,034 | 174,841,729 | 31,638,827 | 200,812,671 | 161,497,297 | 29,708,126 |
-| `push0_proxy` | 24,770 | 13,420 | 1,029 | 8,440 | 4,780 | 471 |
-| `precompile_ecrecover` | 68,711 | 62,080 | 35,180 | 45,849 | 60,300 | 33,500 |
-| `precompile_sha256` | 13,630 | 9,720 | 1,170 | 7,300 | 3,670 | 1,070 |
-| `precompile_modexp` | 1,763,692 | 1,798,201 | 1,340,392 | 1,857,322 | 1,794,631 | 1,270,091 |
-| `precompile_bn254_pairing` | 776,551 | 703,320 | 555,111 | 663,290 | 714,841 | 726,981 |
-| `precompile_bls12_381` | 21,750 | 13,790 | 4,360 | 13,890 | 8,670 | 3,420 |
-| `precompile_kzg` | 1,318,782 | 1,270,611 | 968,791 | 1,310,061 | 1,313,391 | 1,251,161 |
-| `precompile_p256verify` | 111,009 | 83,410 | 52,990 | 93,801 | 88,180 | 57,370 |
-| `onchain_lm_v2` | 1,616,006,758 | 1,172,842,380 | 178,797,832 | 1,584,941,631 | 1,105,646,523 | 175,787,920 |
-| `aggregation_router_v6` | 4,212,494 | 2,012,361 | 287,760 | 474,340 | 314,171 | 126,610 |
-| `universal_router` | 1,243,190 | 709,371 | 110,780 | 97,100 | 92,480 | 44,910 |
-| `entry_point_v0_7` | 2,618,622 | 1,841,791 | 204,010 | 360,160 | 274,270 | 136,970 |
-| `curve_tricrypto2` | 1,580,411 | 1,118,401 | 70,080 | 208,070 | 143,760 | 22,380 |
-| `balancer_vault` | 2,033,772 | 1,339,401 | 63,461 | 96,870 | 85,060 | 33,620 |
-| `succinct_staking` | 1,978,602 | 59,870 | 16,750 | 36,710 | 24,730 | 6,010 |
-| `uniswap_v4_pool_manager` | 863,941 | 68,290 | 7,370 | 37,630 | 21,830 | 7,900 |
-| `curve_3pool` | 900,561 | 122,570 | 21,110 | 94,630 | 71,350 | 12,320 |
-| `usdt` | 304,861 | 31,210 | 3,880 | 20,890 | 11,691 | 3,060 |
-| `univ2_router` | 474,841 | 16,800 | 1,560 | 7,930 | 3,910 | 1,290 |
-| `airdrop` | 23,701 | 14,710 | 1,050 | 5,030 | 3,380 | 610 |
-| `bswap64_opt` | 25,610 | 18,530 | 1,120 | 7,190 | 3,440 | 760 |
-| `loop_arithmetic` | 560,561 | 446,301 | 51,680 | 541,610 | 471,580 | 51,040 |
-| `loop_memory` | 526,240 | 351,870 | 39,900 | 481,260 | 383,541 | 40,211 |
-| `loop_storage` | 775,801 | 539,620 | 38,940 | 673,331 | 440,320 | 36,210 |
-| `loop_staticcall` | 272,500 | 228,881 | 39,630 | 326,180 | 214,660 | 23,269 |
-| `cold_large_contract` | 22,350 | 7,420 | 540 | 3,480 | 2,250 | 440 |
-| `loop_keccak_unique` | 1,238,381 | 1,263,121 | 695,830 | 1,219,621 | 1,172,711 | 606,880 |
-| `loop_transient_storage` | 1,064,741 | 864,181 | 82,429 | 809,071 | 700,621 | 90,010 |
-| `deep_call_revert` | 662,611 | 100,890 | 115,071 | 113,520 | 68,420 | 20,010 |
-| `loop_create2_deploy` | 379,030 | 365,500 | 76,109 | 300,221 | 301,970 | 61,910 |
+| `snailtracer` | 190,950,458 | 90,578,010 | 40,055,475 | 159,975,131 | 69,788,421 | 34,693,300 |
+| `erc20_transfer` | 22,986,201 | 11,878,181 | 6,565,786 | 16,737,284 | 9,452,088 | 6,163,296 |
+| `hash_10k` | 9,330,098 | 7,393,496 | 3,681,673 | 7,452,447 | 5,514,955 | 3,275,373 |
+| `fibonacci` | 86,270 | 34,410 | 10,820 | 82,460 | 30,520 | 14,060 |
+| `factorial` | 100,011 | 29,821 | 14,540 | 90,710 | 37,100 | 12,890 |
+| `bswap64` | 12,590 | 2,900 | 1,520 | 3,750 | 1,390 | 950 |
+| `counter` | 12,640 | 2,120 | 1,180 | 2,590 | 760 | 830 |
+| `weth` | 25,620 | 4,550 | 3,390 | 5,511 | 3,330 | 2,410 |
+| `usdc_proxy` | 17,520 | 4,350 | 1,620 | 5,820 | 1,110 | 789 |
+| `fiat_token` | 11,390 | 2,260 | 810 | 2,330 | 1,040 | 751 |
+| `uniswap_v2_pair` | 12,870 | 2,709 | 1,440 | 2,980 | 1,120 | 889 |
+| `uniswap_v3_pool` | 109,921 | 44,290 | 17,870 | 47,060 | 19,500 | 7,510 |
+| `seaport` | 12,700 | 2,990 | 1,570 | 3,000 | 1,570 | 1,190 |
+| `curve_stableswap` | 369,751 | 81,840 | 46,730 | 175,860 | 86,060 | 38,520 |
+| `burntpix` | 137,000,740 | 60,704,183 | 25,306,492 | 110,585,387 | 45,208,440 | 23,559,210 |
+| `push0_proxy` | 16,340 | 2,790 | 760 | 4,950 | 920 | 610 |
+| `precompile_ecrecover` | 48,270 | 43,930 | 28,109 | 50,740 | 45,840 | 26,330 |
+| `precompile_sha256` | 11,530 | 3,830 | 1,100 | 3,890 | 3,320 | 1,210 |
+| `precompile_modexp` | 1,818,561 | 1,783,802 | 1,315,851 | 1,724,442 | 1,879,722 | 1,209,261 |
+| `precompile_bn254_pairing` | 663,290 | 799,351 | 639,540 | 839,550 | 737,211 | 599,291 |
+| `precompile_bls12_381` | 15,510 | 7,740 | 3,070 | 6,900 | 6,160 | 3,590 |
+| `precompile_kzg` | 1,102,981 | 1,350,471 | 845,351 | 1,079,531 | 1,204,272 | 1,068,061 |
+| `precompile_p256verify` | 84,370 | 78,000 | 55,000 | 90,680 | 74,440 | 45,440 |
+| `onchain_lm_v2` | 745,673,836 | 348,372,926 | 150,492,273 | 744,269,354 | 335,977,315 | 149,361,501 |
+| `aggregation_router_v6` | 2,595,403 | 580,161 | 315,480 | 258,400 | 214,400 | 131,270 |
+| `universal_router` | 750,981 | 103,820 | 89,891 | 74,500 | 54,080 | 38,010 |
+| `entry_point_v0_7` | 2,347,532 | 304,550 | 220,070 | 254,830 | 226,300 | 155,780 |
+| `curve_tricrypto2` | 1,238,401 | 125,520 | 88,649 | 124,830 | 36,560 | 21,160 |
+| `balancer_vault` | 1,971,192 | 121,740 | 78,960 | 69,309 | 45,310 | 38,750 |
+| `succinct_staking` | 60,060 | 29,910 | 22,360 | 20,180 | 7,950 | 3,810 |
+| `uniswap_v4_pool_manager` | 60,700 | 30,820 | 6,300 | 15,420 | 9,170 | 8,800 |
+| `curve_3pool` | 117,611 | 56,120 | 19,569 | 42,210 | 20,960 | 10,610 |
+| `usdt` | 32,340 | 9,700 | 5,040 | 11,120 | 5,800 | 4,190 |
+| `univ2_router` | 13,190 | 4,200 | 1,411 | 3,700 | 1,280 | 650 |
+| `airdrop` | 14,070 | 2,580 | 1,030 | 2,710 | 770 | 769 |
+| `bswap64_opt` | 11,870 | 2,740 | 1,489 | 2,740 | 1,270 | 660 |
+| `loop_arithmetic` | 325,141 | 100,070 | 60,060 | 297,301 | 113,190 | 59,590 |
+| `loop_memory` | 304,070 | 72,800 | 41,000 | 289,751 | 73,590 | 35,840 |
+| `loop_storage` | 492,390 | 74,151 | 46,920 | 387,931 | 62,820 | 20,890 |
+| `loop_staticcall` | 254,811 | 76,089 | 30,120 | 183,350 | 91,591 | 22,690 |
+| `cold_large_contract` | 9,031 | 1,350 | 690 | 1,731 | 640 | 571 |
+| `loop_keccak_unique` | 1,147,871 | 1,180,231 | 770,031 | 1,168,321 | 968,301 | 820,921 |
+| `loop_transient_storage` | 810,740 | 196,950 | 76,550 | 502,691 | 216,440 | 70,530 |
+| `deep_call_revert` | 111,050 | 29,780 | 142,021 | 60,520 | 25,500 | 14,190 |
+| `loop_create2_deploy` | 425,750 | 242,540 | 63,820 | 338,280 | 238,881 | 66,860 |
 
-## CPU and allocation profiles
+## The gaps this sprint targeted
 
-The milestone 3 CPU profile attributed 16.1% of samples directly to opcode execution and 11.1% to the scheduled loop. The allocation profile attributed 41.7% of sampled bytes to the backend access list’s address insertions. The optimized backend owns warmth and transient slots, journals changes by dense index, and publishes surviving storage changes and logs at finalisation. Simulations can roll those changes back in the flat arrays. Scheduled arithmetic and in-bounds memory operations have direct fast paths.
+Go time divided by Zig time, from the table above.
 
-These Go benchmark results cover one simulated call with rollback on a reused VM. The paired CLI medians above measure the release comparison. The profiling runs used separate containers and the Go benchmark driver's iteration counts. The per-call averages include first-use buffer growth amortized across those iterations.
+| Area | Workload | Mode | Before | After |
+| --- | --- | --- | ---: | ---: |
+| Tier 1 dispatch | `loop_arithmetic` | warm | 4.99 | 1.90 |
+|  | `fibonacci` | warm | 5.86 | 2.17 |
+|  | `factorial` | warm | 7.04 | 2.88 |
+|  | `onchain_lm_v2` | warm | 4.98 | 2.25 |
+|  | `snailtracer` | warm | 4.61 | 2.01 |
+|  | `burntpix` | warm | 4.69 | 1.92 |
+| State, memory and calls | `loop_storage` | warm | 18.57 | 3.01 |
+|  | `loop_transient_storage` | warm | 7.13 | 3.07 |
+|  | `loop_memory` | warm | 8.08 | 2.05 |
+|  | `loop_staticcall` | warm | 8.08 | 4.04 |
+|  | `usdc_proxy` | warm | 7.38 | 1.41 |
+|  | `push0_proxy` | warm | 8.11 | 1.51 |
+| Per-transaction cost | `counter` | warm | 3.12 | 0.92 |
+|  | `cold_large_contract` | warm | 3.03 | 1.12 |
+| Cold start | `cold_large_contract` | cold | 13.09 | 1.96 |
+|  | `fiat_token` | cold | 14.06 | 2.79 |
+|  | `univ2_router` | cold | 9.35 | 2.98 |
+|  | `balancer_vault` | cold | 24.96 | 1.54 |
+|  | `curve_tricrypto2` | cold | 13.97 | 1.42 |
+|  | `entry_point_v0_7` | cold | 10.67 | 1.38 |
+| Keccak | `hash_10k` | warm | 2.28 | 1.68 |
+|  | `loop_keccak_unique` | warm | 1.42 | 1.18 |
 
-| Workload | M3 bytes/call | Final bytes/call | M3 allocations/call | Final allocations/call |
-| --- | ---: | ---: | ---: | ---: |
-| `loop_arithmetic` | 2,432 | 55 | 11 | 1 |
-| `loop_memory` | 2,434 | 50 | 11 | 1 |
-| `loop_storage` | 199,396 | 225 | 1,548 | 1 |
-| `loop_keccak_unique` | 2,467 | 86 | 11 | 1 |
-| `erc20_transfer` | 5,825,045 | 138,817 | 50,034 | 2 |
-| `deep_call_revert` | 33,472 | 1,175 | 269 | 34 |
-| `uniswap_v3_pool` | 2,862 | 432 | 13 | 3 |
-| `cold_large_contract` | 2,409 | 32 | 11 | 1 |
+## Allocation
 
-The Tier 0 allocation regression test measures a straight-line arithmetic and memory program after its slab is acquired. It requires zero allocations per frame. Returned byte slices and committed receipt objects have independent ownership.
+Warm figures are per simulated call with rollback on a reused VM, from the Go benchmark driver. Cold figures build a new VM per call. The first seven "before" rows are the figures the previous release recorded for the same driver. The other "before" rows come from profiling jobs `8c95858cfe56ccad23a3a7bf` and `132c88050e84c698827aa1e3` on commit `8a73b4f0`. All "after" figures come from job `989c0d036e90588de46b7e95`.
+
+| Workload | Mode | Before bytes | After bytes | Before allocations | After allocations |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `loop_arithmetic` | warm | 55 | 34 | 1 | 1 |
+| `loop_memory` | warm | 50 | 33 | 1 | 1 |
+| `loop_storage` | warm | 225 | 40 | 1 | 1 |
+| `loop_keccak_unique` | warm | 86 | 52 | 1 | 1 |
+| `erc20_transfer` | warm | 138,817 | 19,920 | 2 | 0 |
+| `deep_call_revert` | warm | 1,175 | 50 | 34 | 1 |
+| `uniswap_v3_pool` | warm | 432 | 385 | 3 | 3 |
+| `loop_staticcall` | warm | 24,623 | 37 | 769 | 1 |
+| `balancer_vault` | cold | 2,304,616 | 2,589 | 73 | 12 |
+| `entry_point_v0_7` | cold | 2,759,868 | 4,477 | 153 | 42 |
+| `cold_large_contract` | cold | 12,160 | 1,620 | 17 | 6 |
+
+The one allocation that remains in most warm calls is the copy of the top-level return data, which the caller owns. The Tier 0 allocation regression test still requires zero allocations per frame.
+
+## Compiler profile
+
+`cmd/guillotine-go-bench/default.pgo` was retrained on this code in job `8cb0ca6b096313be4b111b8e` with `scripts/pgo.sh`. It merges warm profiles of 12 workloads with cold profiles of four, so the Tier 0 loop and the lazy compiler carry weight alongside the Tier 1 loop. `go build` applies it to the benchmark command automatically. An unprofiled build measured 1.91× cold and 1.68× warm against Zig in job `bf156e927cd67cb54a1f926a`. The profile's effect is within the noise between container allocations.
 
 ## Crypto selection
 
-The three-run median for ECRECOVER was 35,856 ns/op with cgo secp256k1 and 145,635 ns/op in the no-cgo build. For the KZG workload the Go backend measured 1,513,795 ns/op versus 1,610,481 ns/op for c-kzg. The default build uses cgo recovery and Go KZG. These measurements cover the two backends on this host. Other precompiles use the pinned fork-specific implementations.
+Unchanged from the previous release. The three-run median for ECRECOVER was 35,856 ns/op with cgo secp256k1 and 145,635 ns/op in the no-cgo build. For the KZG workload the Go backend measured 1,513,795 ns/op versus 1,610,481 ns/op for c-kzg. The default build uses cgo recovery and Go KZG.
+
+A direct, pure-Go Keccak-256 with an unrolled permutation measured 560 ns per 64-byte hash against 435 ns for the pinned sponge with its assembly permutation (job `ec89f778b6bf6a06b3545ef7`). The sponge stays.
 
 ## Reproduce
 
 ```sh
+# The release gate: vet, tests, race tests, state tests in three tiers and
+# timed parity. BEFORE names a checkout of the commit to compare against.
+NEED_EEST=1 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh \
+  'BEFORE=.before ROUNDS=3 SAMPLES=15 scripts/verify.sh'
+
+# CPU profile and allocation counts per workload, warm then cold.
 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
-  export GOAMD64=v3
-  go build -o /tmp/guillotine-go-bench ./cmd/guillotine-go-bench
-  curl -fsS "$BENCH_BASELINE_URL" -o /tmp/milestone3
-  chmod +x /tmp/milestone3
-  python3 scripts/compare.py --baseline /tmp/milestone3 --warmup 5 --samples 15
+  scripts/profile.sh BenchmarkCorpus 20 loop_arithmetic loop_storage
+  scripts/profile.sh BenchmarkCold 20 balancer_vault cold_large_contract
 '
-NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
-  export GOAMD64=v3
-  go test -pgo=off ./cmd/guillotine-go-bench -run "^$" -bench BenchmarkCorpus \
-    -benchtime=2s -cpuprofile=/tmp/train.cpu -memprofile=/tmp/train.mem
-  go tool pprof -top /tmp/train.cpu
-  go tool pprof -top -alloc_space /tmp/train.mem
-'
+
+# Retrain the compiler profile, then decode the marked block of the output
+# into cmd/guillotine-go-bench/default.pgo.
+NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'scripts/pgo.sh'
 ```
-
-Unit and race tests passed in Cloudflare job `6b3f3e4411ffafcf9c980f20`. The v3 release run also passed `go vet ./...`.
-
-Cloudflare jobs `a35e0ff59d7c33464e10dec4` and `d2cdfdbbfd4a7d0e3ce4fa88` generated the baseline profiles and PGO training profile. Jobs `38a904439d9cee5e13459f8e` and `b96c5cd131d2a4eae352df4d` compared the cryptographic backends.

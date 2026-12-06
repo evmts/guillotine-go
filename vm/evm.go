@@ -94,7 +94,7 @@ type EVM struct {
 	// which rules out the address prefix test in front of the map.
 	highPrecompiles bool
 	cache           CodeCache
-	frames      []*frameSlab
+	frames          []*frameSlab
 
 	hasher    crypto.KeccakState // Keccak256 hasher instance shared across opcodes
 	hasherBuf common.Hash        // Keccak256 hasher result array shared across opcodes

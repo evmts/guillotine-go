@@ -120,7 +120,6 @@ func (s *simulation) machine() *vm.EVM {
 	return e
 }
 
-
 // release recycles the frame slabs and the flat state tables of a machine.
 func release(e *vm.EVM) {
 	e.Release()

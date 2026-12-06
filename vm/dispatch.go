@@ -44,6 +44,9 @@ func (evm *EVM) Release() {
 		if cap(f.memory.store) > 256<<10 {
 			f.memory.store = nil
 		}
+		if cap(f.memory.out) > 256<<10 {
+			f.memory.out = nil
+		}
 		framePool.Put(f)
 		evm.frames[i] = nil
 	}
@@ -63,6 +66,7 @@ func (evm *EVM) frame(c *Contract) *frameSlab {
 	f.pc = 0
 	return f
 }
+
 // heat returns the analysis state for a contract's code. Init code has no
 // stable identity, so it gets the frame's own entry, reset for this run.
 func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
@@ -356,7 +360,9 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 				return nil, nil
 			}
 			// The byte after a jump opcode starts an instruction.
-			c.jumps.add(pc + 1)
+			if c.jumps != nil {
+				c.jumps.add(pc + 1)
+			}
 			dest := slot(sp, 1)
 			sp = unsafe.Add(sp, -32)
 			if op == JUMPI {

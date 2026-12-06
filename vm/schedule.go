@@ -92,34 +92,34 @@ const (
 // Items above the opcode range. A K suffix marks a constant operand folded
 // into the item: a table index in arg, or the value itself where noted.
 const (
-	blockOp    uint16 = 256 + iota // gas and stack guard for one basic block
-	smallOp                        // push arg
-	wordOp                         // push words[arg]
-	invalidOp                      // opcode arg is undefined in this fork
-	linkOp                         // continue at item arg-1, compiling pc first when arg is zero
-	jumpOp                         // static JUMP
-	jumpiOp                        // static JUMPI
-	zeroJumpi                      // ISZERO, PUSH, JUMPI
-	ltJumpi                        // LT, PUSH, JUMPI
-	gtJumpi                        // GT, PUSH, JUMPI
-	sltJumpi                       // SLT, PUSH, JUMPI
-	sgtJumpi                       // SGT, PUSH, JUMPI
-	eqJumpi                        // EQ, PUSH, JUMPI
-	dupJumpi                       // DUPn, [ISZERO,] PUSH, JUMPI
-	addK                           // PUSH, [SWAP1,] ADD
-	subK                           // PUSH, SWAP1, SUB
-	rsubK                          // PUSH, SUB
-	mulK                           // PUSH, [SWAP1,] MUL
-	divK                           // PUSH, SWAP1, DIV
-	andK                           // PUSH, [SWAP1,] AND
-	shlK                           // PUSH, SHL with the shift in arg
-	shrK                           // PUSH, SHR with the shift in arg
-	sarK                           // PUSH, SAR with the shift in arg
-	mloadK                         // PUSH, MLOAD with the offset in arg
-	mstoreK                        // PUSH, MSTORE with the offset in arg
-	dupAdd                         // DUPn, ADD
-	dupMstore                      // DUPn, MSTORE
-	swapPop                        // SWAPn, POP
+	blockOp   uint16 = 256 + iota // gas and stack guard for one basic block
+	smallOp                       // push arg
+	wordOp                        // push words[arg]
+	invalidOp                     // opcode arg is undefined in this fork
+	linkOp                        // continue at item arg-1, compiling pc first when arg is zero
+	jumpOp                        // static JUMP
+	jumpiOp                       // static JUMPI
+	zeroJumpi                     // ISZERO, PUSH, JUMPI
+	ltJumpi                       // LT, PUSH, JUMPI
+	gtJumpi                       // GT, PUSH, JUMPI
+	sltJumpi                      // SLT, PUSH, JUMPI
+	sgtJumpi                      // SGT, PUSH, JUMPI
+	eqJumpi                       // EQ, PUSH, JUMPI
+	dupJumpi                      // DUPn, [ISZERO,] PUSH, JUMPI
+	addK                          // PUSH, [SWAP1,] ADD
+	subK                          // PUSH, SWAP1, SUB
+	rsubK                         // PUSH, SUB
+	mulK                          // PUSH, [SWAP1,] MUL
+	divK                          // PUSH, SWAP1, DIV
+	andK                          // PUSH, [SWAP1,] AND
+	shlK                          // PUSH, SHL with the shift in arg
+	shrK                          // PUSH, SHR with the shift in arg
+	sarK                          // PUSH, SAR with the shift in arg
+	mloadK                        // PUSH, MLOAD with the offset in arg
+	mstoreK                       // PUSH, MSTORE with the offset in arg
+	dupAdd                        // DUPn, ADD
+	dupMstore                     // DUPn, MSTORE
+	swapPop                       // SWAPn, POP
 )
 
 // Static branches keep the target byte offset in pc and resolve it to an
@@ -152,10 +152,10 @@ type DispatchItem struct {
 // Tier 0: it compiles up to the next conditional branch and leaves a jump
 // destination uncompiled until its second visit.
 type schedule struct {
-	code   []byte
-	table  *JumpTable
-	items  []DispatchItem
-	words  []U256
+	code  []byte
+	table *JumpTable
+	items []DispatchItem
+	words []U256
 	// labels maps a byte offset to its label through pages of 256 offsets,
 	// allocated when a region is first compiled.
 	labels []*[256]uint32
