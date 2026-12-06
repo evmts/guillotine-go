@@ -14,6 +14,7 @@ CFBOX="$HOME/.vibe-orch/bin/cfbox"
 NEED_EEST="${NEED_EEST:-0}"
 NEED_BENCH="${NEED_BENCH:-0}"
 USE_BUILD_CACHE="${USE_BUILD_CACHE:-0}"
+SAVE_BUILD_CACHE="${SAVE_BUILD_CACHE:-0}"
 CMD="${*:-go version && go test ./...}"
 
 GO_URL=$("$CFBOX" sign --hours 24 cache/guillotine-go-toolchain.tzst)
@@ -33,6 +34,7 @@ GO_CACHE_URL=$("$CFBOX" sign --hours 24 cache/guillotine-go-cache.tzst)
   --env "NEED_EEST=$NEED_EEST" \
   --env "NEED_BENCH=$NEED_BENCH" \
   --env "USE_BUILD_CACHE=$USE_BUILD_CACHE" \
+  --env "SAVE_BUILD_CACHE=$SAVE_BUILD_CACHE" \
   --env "CMD=$CMD" \
   "$REPO_ROOT" -- bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
@@ -43,7 +45,7 @@ mkdir -p /opt/go /opt/evm-deps /tmp/bins /tmp/workloads /tmp/eest /root/go /root
 PIDS=()
 curl -fsS "$GO_URL" | zstd -dcq | tar -xf - -C / &
 PIDS+=($!)
-curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C / &
+curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
 PIDS+=($!)
 if [[ "$NEED_EEST" == "1" ]]; then
   curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &
@@ -56,7 +58,7 @@ if [[ "$NEED_BENCH" == "1" ]]; then
   PIDS+=($!)
 fi
 if [[ "$USE_BUILD_CACHE" == "1" ]]; then
-  (curl -fsS "$GO_CACHE_URL" 2>/dev/null | zstd -dcq | tar -xf - -C / || true) &
+  (curl -fsS "$GO_CACHE_URL" | zstd -dcq | tar -xf - -C / --exclude=work/go.mod --exclude=work/go.sum) &
   PIDS+=($!)
 fi
 for p in "${PIDS[@]}"; do wait "$p"; done
@@ -68,5 +70,9 @@ export CGO_CFLAGS="-O3 -I/opt/evm-deps/include"
 export CGO_CXXFLAGS="-O3 -I/opt/evm-deps/include"
 export CGO_LDFLAGS="-L/opt/evm-deps/lib"
 cd /work
-eval "$CMD"
+bash -euo pipefail -c "$CMD"
+if [[ "$SAVE_BUILD_CACHE" == "1" ]]; then
+  tar -C / -cf - root/go/pkg/mod root/.cache/go-build work/go.mod work/go.sum | zstd -1 -T4 -q -o /tmp/go-cache.tzst
+  node scripts/r2_put.mjs /tmp/go-cache.tzst "$GO_CACHE_URL"
+fi
 '
