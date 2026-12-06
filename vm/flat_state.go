@@ -1,12 +1,13 @@
 package vm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/bits"
 	"math/rand/v2"
-	"slices"
 	"sort"
 	"sync"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -32,6 +33,8 @@ type FlatState struct {
 	logs        []logRecord
 	logData     []byte
 	published   int
+	// epoch advances at every snapshot and rollback.
+	epoch uint64
 	// One plus the index of the most recent address and slot entries.
 	lastAddress, lastSlot int
 	// Active precompiles below 0x200 are warm without a table entry. The
@@ -53,6 +56,9 @@ type slotValue struct {
 type slotEntry struct {
 	key   slotKey
 	value slotValue
+	// saved is the journal epoch that last recorded this entry. A second
+	// write in the same epoch needs no second record.
+	saved uint64
 }
 type slotUndo struct {
 	index int
@@ -90,6 +96,7 @@ var flatBuffers = sync.Pool{New: func() any { return new(FlatState) }}
 func NewFlatState(db StateDB) *FlatState {
 	s := flatBuffers.Get().(*FlatState)
 	s.StateDB = db
+	s.epoch = 1
 	// Secret multipliers keep chosen storage keys from colliding.
 	for i := range s.secret {
 		s.secret[i] = rand.Uint64() | 1
@@ -201,11 +208,15 @@ func (s *FlatState) index(k *slotKey) int {
 }
 func (s *FlatState) save(i int) {
 	if len(s.checkpoints) > 0 {
-		s.undo = append(s.undo, slotUndo{i, s.entries[i].value})
+		if e := &s.entries[i]; e.saved != s.epoch {
+			e.saved = s.epoch
+			s.undo = append(s.undo, slotUndo{i, e.value})
+		}
 	}
 }
 func (s *FlatState) Snapshot() int {
 	id := s.StateDB.Snapshot()
+	s.epoch++
 	s.checkpoints = append(s.checkpoints, checkpoint{id, len(s.undo), len(s.logs), len(s.logData), s.published})
 	return id
 }
@@ -215,6 +226,7 @@ func (s *FlatState) RevertToSnapshot(id int) {
 		panic("unknown flat state snapshot")
 	}
 	s.StateDB.RevertToSnapshot(id)
+	s.epoch++
 	if s.code.mutated {
 		s.dropCode()
 	}
@@ -270,7 +282,7 @@ func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, des
 		s.precompiles, s.active, s.high = [8]uint64{}, s.active[:0], s.high[:0]
 		return
 	}
-	if !slices.Equal(pre, s.active) {
+	if !bytes.Equal(addressBytes(pre), addressBytes(s.active)) {
 		s.precompiles, s.active, s.high = [8]uint64{}, append(s.active[:0], pre...), s.high[:0]
 		for i := range pre {
 			if n, ok := lowAddress(&pre[i]); ok {
@@ -297,6 +309,10 @@ func (s *FlatState) Prepare(r params.Rules, sender, coinbase common.Address, des
 		}
 	}
 }
+func addressBytes(a []common.Address) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(a))), len(a)*common.AddressLength)
+}
+
 // lowAddress reports the value of an address below 0x200.
 func lowAddress(a *common.Address) (uint, bool) {
 	if binary.LittleEndian.Uint64(a[:])|binary.LittleEndian.Uint64(a[8:])|uint64(binary.LittleEndian.Uint16(a[16:])) != 0 || a[18] > 1 {
@@ -383,6 +399,36 @@ func (s *FlatState) load(a *common.Address, k *common.Hash, lists bool) (common.
 func (s *FlatState) slot(a common.Address, k common.Hash) (current, original common.Hash, warm bool) {
 	v := &s.entries[s.storage(a, k)].value
 	return v.current, v.original, v.warm
+}
+
+// store performs an SSTORE priced by EIP-2929 with one table lookup. It
+// returns the gas cost and the refund counter changes; the caller applies
+// the subtraction before the addition.
+func (s *FlatState) store(a *common.Address, k, v *common.Hash, clearingRefund uint64) (cost, add, sub uint64) {
+	i := s.index(&slotKey{address: *a, key: *k})
+	if !s.entries[i].value.warm {
+		s.AddAddressToAccessList(*a)
+	}
+	s.save(i)
+	e := &s.entries[i].value
+	if !e.loaded {
+		e.current, e.original = s.StateDB.GetStateAndCommittedState(*a, *k)
+		e.loaded = true
+	}
+	if !e.warm {
+		e.warm = true
+		cost = params.ColdSloadCostEIP2929
+	}
+	price, add, sub := sstoreCost(&e.current, &e.original, v, clearingRefund)
+	if e.current != *v {
+		if s.buffered {
+			e.dirty = true
+		} else {
+			s.StateDB.SetState(*a, *k, *v)
+		}
+		e.current = *v
+	}
+	return cost + price, add, sub
 }
 func (s *FlatState) GetStateAndCommittedState(a common.Address, k common.Hash) (common.Hash, common.Hash) {
 	i := s.storage(a, k)

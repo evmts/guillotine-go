@@ -114,7 +114,7 @@ func TestMemoryFusions(t *testing.T) {
 		code := append([]byte{0x60, 0x80, 0x5f, 0x52, 0x5f, 0x5b}, tc.ops...)
 		code = append(code, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3)
 		sched := newSchedule(code, &osakaInstructionSet)
-		sched.entry(0)
+		sched.entry(0, true)
 		found := false
 		for _, it := range sched.items {
 			found = found || it.op == tc.tag

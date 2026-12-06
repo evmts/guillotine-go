@@ -1,6 +1,9 @@
 package vm
 
 import (
+	"encoding/binary"
+	"unsafe"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 )
@@ -80,9 +83,14 @@ const (
 // never be a valid destination.
 const noTarget = ^uint32(0)
 
-// The high bit of a label marks a JUMPDEST. The rest is one plus the item
-// index of the block header compiled for that byte offset.
-const jumpdestLabel = 1 << 31
+// A label is one plus the item index of the block header compiled for a
+// byte offset. The high bit marks a JUMPDEST. A label that carries only the
+// visited bit belongs to a proven jump destination that lazy execution
+// declined to compile on its first visit.
+const (
+	jumpdestLabel = 1 << 31
+	visitedLabel  = 1 << 30
+)
 
 type DispatchItem struct {
 	pc, arg   uint32
@@ -90,10 +98,15 @@ type DispatchItem struct {
 	low, high int16
 }
 
-// A schedule compiles lazily. It starts empty; execution compiles the
-// straight-line region behind each entry point and jump destination it
-// reaches. Compiled items never move in the item numbering, though the
-// backing arrays may be reallocated by a later compilation.
+// A schedule compiles on demand. It starts empty; execution compiles the
+// region behind each entry point and jump destination it reaches. Compiled
+// items keep their numbering, though a later compilation may reallocate the
+// backing arrays.
+//
+// An eager caller compiles through conditional branches, so fallthrough
+// costs no extra dispatch. A lazy caller is promoting one hot loop out of
+// Tier 0: it compiles up to the next conditional branch and leaves a jump
+// destination uncompiled until its second visit.
 type schedule struct {
 	code   []byte
 	table  *JumpTable
@@ -110,11 +123,11 @@ type pending struct {
 	op      OpCode
 	literal bool
 	invalid bool
-	value   U256
+	pc      uint32
 }
 
 func newSchedule(code []byte, table *JumpTable) *schedule {
-	return &schedule{code: code, table: table, labels: make([]*[256]uint32, len(code)>>8+1)}
+	return &schedule{code: code, table: table, labels: make([]*[256]uint32, len(code)>>8+1), items: make([]DispatchItem, 0, 128)}
 }
 func (s *schedule) label(pc int) uint32 {
 	if page := s.labels[pc>>8]; page != nil {
@@ -131,36 +144,54 @@ func (s *schedule) setLabel(pc int, l uint32) {
 	page[pc&255] = l
 }
 
+// proven reports whether a compilation or an earlier jump has shown that a
+// JUMPDEST byte at pc is an instruction.
+func (s *schedule) proven(pc int) bool { return s.label(pc) != 0 }
+
 // entry returns the item index for a known instruction boundary.
-func (s *schedule) entry(pc int) int {
-	if l := s.label(pc); l != 0 {
-		return int(l&^jumpdestLabel) - 1
+func (s *schedule) entry(pc int, eager bool) int {
+	if l := s.label(pc) &^ (jumpdestLabel | visitedLabel); l != 0 {
+		return int(l) - 1
 	}
-	return s.compile(pc)
+	return s.compile(pc, eager)
 }
 
-// target returns the item index for a jump destination, or -1.
-func (s *schedule) target(dest uint64) int {
+// Results of target other than an item index.
+const (
+	invalidTarget  = -1
+	deferredTarget = -2 // valid, but left to Tier 0 on this first visit
+)
+
+// target returns the item index for a jump destination.
+func (s *schedule) target(dest uint64, eager bool) int {
 	if dest >= uint64(len(s.code)) || OpCode(s.code[dest]) != JUMPDEST {
-		return -1
+		return invalidTarget
 	}
-	if l := s.label(int(dest)); l != 0 {
-		return int(l&^jumpdestLabel) - 1
+	l := s.label(int(dest))
+	if l &^= jumpdestLabel; l&^visitedLabel != 0 {
+		return int(l) - 1
 	}
-	if !instructionBoundary(s.code, int(dest)) {
-		return -1
+	if l == 0 {
+		if !instructionBoundary(s.code, int(dest)) {
+			return invalidTarget
+		}
+		if !eager {
+			s.setLabel(int(dest), visitedLabel)
+			return deferredTarget
+		}
 	}
-	return s.compile(int(dest))
+	return s.compile(int(dest), eager)
 }
 
 // compile emits consecutive blocks from an uncompiled instruction boundary
-// until control cannot fall through, reaches compiled code, or the region
-// is long enough to defer the rest.
-func (s *schedule) compile(pc int) int {
+// until control cannot fall through or reaches compiled code. A link item
+// defers the rest once the region is long enough, or, for a lazy caller,
+// at the first conditional branch.
+func (s *schedule) compile(pc int, eager bool) int {
 	first := len(s.items)
 	for limit := first + 384; ; {
-		if l := s.label(pc); l != 0 {
-			s.items = append(s.items, DispatchItem{op: linkOp, arg: l &^ jumpdestLabel})
+		if l := s.label(pc) &^ (jumpdestLabel | visitedLabel); l != 0 {
+			s.items = append(s.items, DispatchItem{op: linkOp, arg: l})
 			break
 		}
 		if pc == len(s.code) {
@@ -172,8 +203,12 @@ func (s *schedule) compile(pc int) int {
 			s.items = append(s.items, DispatchItem{op: linkOp, pc: uint32(pc)})
 			break
 		}
-		var falls bool
-		if pc, falls = s.block(pc); !falls {
+		var falls, forks bool
+		if pc, falls, forks = s.block(pc); !falls {
+			break
+		}
+		if forks && !eager {
+			s.items = append(s.items, DispatchItem{op: linkOp, pc: uint32(pc)})
 			break
 		}
 	}
@@ -192,8 +227,9 @@ func inBlock(op OpCode) bool {
 }
 
 // block compiles the basic block at pc. It returns the offset after the
-// block and whether control can fall through to it.
-func (s *schedule) block(pc int) (int, bool) {
+// block, whether control can fall through to it, and whether the block ends
+// in a conditional branch.
+func (s *schedule) block(pc int) (next int, falls, forks bool) {
 	code, table := s.code, s.table
 	head := len(s.items)
 	label := uint32(head + 1)
@@ -204,7 +240,7 @@ func (s *schedule) block(pc int) (int, bool) {
 	s.items = append(s.items, DispatchItem{op: blockOp, pc: uint32(pc)})
 	ops := s.ops[:0]
 	low, high, delta, gas := 0, 1024, 0, uint64(0)
-	falls := true
+	falls = true
 	for {
 		op := OpCode(code[pc])
 		spec := table[op]
@@ -213,32 +249,52 @@ func (s *schedule) block(pc int) (int, bool) {
 		delta += 1024 - spec.maxStack
 		gas += spec.constantGas
 		n := pushSize(op)
-		p := pending{op: op, invalid: spec.undefined}
-		switch {
-		case spec.undefined:
-		case n > 0:
-			p.literal, p.value = true, U256(immediate(code, pc, n))
-		case op == PUSH0:
-			p.literal = true
-		case op == PC:
-			p.literal, p.value = true, U256{uint64(pc)}
-		}
 		if op != JUMPDEST || spec.undefined {
-			ops = append(ops, p)
+			ops = append(ops, pending{op: op, invalid: spec.undefined, pc: uint32(pc),
+				literal: !spec.undefined && (n > 0 || op == PUSH0 || op == PC)})
 		}
 		pc = min(pc+1+n, len(code))
 		if spec.undefined || op == JUMP || op == STOP || op == RETURN || op == REVERT || op == SELFDESTRUCT {
 			falls = false
 			break
 		}
-		if pc == len(code) || OpCode(code[pc]) == JUMPDEST || op == JUMPI || op == GAS || op >= CREATE || spec.dynamicGas != nil && !inBlock(op) || len(ops) >= 128 {
+		if op == JUMPI {
+			forks = true
+			break
+		}
+		if pc == len(code) || OpCode(code[pc]) == JUMPDEST || op == GAS || op >= CREATE || spec.dynamicGas != nil && !inBlock(op) || len(ops) >= 128 {
 			break
 		}
 	}
 	s.items[head].low, s.items[head].high, s.items[head].arg = int16(low), int16(high), uint32(gas)
 	s.fuse(ops)
 	s.ops = ops
-	return pc, falls
+	return pc, falls, forks
+}
+
+// literal returns the constant a PUSH or PC opcode leaves on the stack.
+func (s *schedule) literal(p *pending) U256 {
+	switch {
+	case p.op == PUSH0:
+		return U256{}
+	case p.op == PC:
+		return U256{uint64(p.pc)}
+	}
+	return pushed(s.code, uint64(p.pc), uint64(p.op-PUSH1)+1)
+}
+
+// pushed decodes the immediate of the PUSH at pc. Bytes past the end of the
+// code read as zero.
+func pushed(code []byte, pc, size uint64) (v U256) {
+	switch {
+	case size <= 8 && pc+9 <= uint64(len(code)):
+		// One load covers the immediate; shift out the bytes after it.
+		return U256{binary.BigEndian.Uint64(code[pc+1:pc+9]) >> (64 - 8*size)}
+	case size == 32 && pc+33 <= uint64(len(code)):
+		v.loadWord(unsafe.Pointer(&code[pc+1]))
+		return v
+	}
+	return U256(immediate(code, int(pc), int(size)))
 }
 func (s *schedule) word(v U256) uint32 {
 	s.words = append(s.words, v)
@@ -292,6 +348,7 @@ func (s *schedule) fuse(ops []pending) {
 	}
 	// literalJumpi reports a PUSH, JUMPI pair at i.
 	literalJumpi := func(i int) bool { return i+1 < len(ops) && ops[i].literal && at(i+1) == JUMPI }
+	value := func(i int) U256 { return s.literal(&ops[i]) }
 	for i := 0; i < len(ops); {
 		p := &ops[i]
 		op := p.op
@@ -300,7 +357,7 @@ func (s *schedule) fuse(ops []pending) {
 			s.emit(invalidOp, uint32(op))
 			i++
 		case p.literal:
-			v := p.value
+			v := value(i)
 			small := v[1]|v[2]|v[3] == 0 && v[0] <= 0xffffffff
 			next, fused, arg := at(i+1), uint16(0), uint32(0)
 			if next == SWAP1 {
@@ -373,7 +430,7 @@ func (s *schedule) fuse(ops []pending) {
 				i++
 				continue
 			}
-			s.branch(compareBranch(op), ops[j].value).sub = invert
+			s.branch(compareBranch(op), value(j)).sub = invert
 			i = j + 2
 		case op >= DUP1 && op <= DUP16:
 			n := int16(op-DUP1) + 1
@@ -383,7 +440,7 @@ func (s *schedule) fuse(ops []pending) {
 			}
 			switch {
 			case literalJumpi(j):
-				it := s.branch(dupJumpi, ops[j].value)
+				it := s.branch(dupJumpi, value(j))
 				it.sub, it.high = zero, n
 				i = j + 2
 			case at(i+1) == ADD:

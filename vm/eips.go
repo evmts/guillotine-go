@@ -124,6 +124,7 @@ func enable2200(jt *JumpTable) {
 // https://eips.ethereum.org/EIPS/eip-2929
 func enable2929(jt *JumpTable) {
 	jt[SSTORE].dynamicGas = gasSStoreEIP2929
+	jt[SSTORE].clearingRefund = params.SstoreClearsScheduleRefundEIP2200
 
 	jt[SLOAD].constantGas = 0
 	jt[SLOAD].dynamicGas = gasSLoadEIP2929
@@ -164,6 +165,7 @@ func enable2929(jt *JumpTable) {
 // - Reduces max refunds to 20% gas
 func enable3529(jt *JumpTable) {
 	jt[SSTORE].dynamicGas = gasSStoreEIP3529
+	jt[SSTORE].clearingRefund = params.SstoreClearsScheduleRefundEIP3529
 	jt[SELFDESTRUCT].dynamicGas = gasSelfdestructEIP3529
 }
 

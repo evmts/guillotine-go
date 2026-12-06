@@ -45,6 +45,10 @@ type operation struct {
 
 	// undefined denotes if the instruction is not officially defined in the jump table
 	undefined bool
+
+	// clearingRefund is the SSTORE clearing refund when EIP-2929 prices the
+	// opcode, and zero under the earlier schedules.
+	clearingRefund uint64
 }
 
 var (

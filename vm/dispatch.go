@@ -2,6 +2,7 @@ package vm
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/math"
@@ -89,6 +90,12 @@ func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 	*recent = recentHeat{k, entry}
 	return entry
 }
+// errTier asks runFast to continue at f.pc in the other tier.
+var errTier = errors.New("switch execution tier")
+
+// runFast drives a frame without tracing. Tier 0 and the compiled schedule
+// hand the frame to each other by returning errTier, so that a contract
+// that alternates between them cannot grow the Go stack.
 func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 	c := f.scope.Contract
 	if evm.Config.Tier == Tier0 || uint64(len(c.Code)) > 1<<30 {
@@ -96,16 +103,30 @@ func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 	}
 	var local heatEntry
 	heat := evm.heat(c, &local)
-	if evm.Config.Tier == Tier1 || heat.calls >= hotCalls {
-		if heat.plan == nil {
-			heat.plan = newSchedule(c.Code, evm.table)
-		}
-		c.schedule = heat.plan
-		return evm.scheduled(f, heat.plan.entry(0))
+	// A warm contract compiles eagerly from its entry point. A cold one
+	// starts in Tier 0 and compiles only the loops that prove hot.
+	eager := evm.Config.Tier == Tier1 || heat.calls >= hotCalls
+	if !eager {
+		heat.calls++
 	}
-	heat.calls++
-	return evm.baseline(f, heat)
+	for compiled := eager; ; compiled = !compiled {
+		var res []byte
+		var err error
+		if compiled {
+			if heat.plan == nil {
+				heat.plan = newSchedule(c.Code, evm.table)
+			}
+			c.schedule = heat.plan
+			res, err = evm.scheduled(f, heat.plan.entry(int(f.pc), eager), eager)
+		} else {
+			res, err = evm.baseline(f, heat)
+		}
+		if err != errTier {
+			return res, err
+		}
+	}
 }
+
 // baseline is Tier 0. It decodes one opcode at a time from f.pc, checks its
 // stack and gas rules, and runs the common opcodes inline against the frame
 // slab. It needs no analysis: a jump proves its own destination. A loop that
@@ -336,11 +357,8 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 			if back && heat != nil {
 				heat.backedges++
 				if heat.backedges >= hotEdges {
-					if heat.plan == nil {
-						heat.plan = newSchedule(code, table)
-					}
-					st.data, c.Gas, c.schedule = f.words[:int(uintptr(sp)-uintptr(base))>>5], gas, heat.plan
-					return evm.scheduled(f, heat.plan.entry(int(pc)))
+					st.data, c.Gas, f.pc = f.words[:int(uintptr(sp)-uintptr(base))>>5], gas, pc
+					return nil, errTier
 				}
 			}
 			continue
@@ -381,7 +399,9 @@ func (m *Memory) expand(offset, n, gas uint64) (uint64, error) {
 // scheduled runs compiled items from item index ip. The stack pointer and
 // the gas counter live in locals; the frame's Stack and the contract's Gas
 // are written back before any code outside this loop can observe them.
-func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
+// A lazy run returns errTier at the first visit to an uncompiled jump
+// destination.
+func (evm *EVM) scheduled(f *frameSlab, ip int, eager bool) ([]byte, error) {
 	var (
 		c       = f.scope.Contract
 		s       = c.schedule
@@ -389,6 +409,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
 		mem     = &f.memory
 		flat, _ = evm.StateDB.(*FlatState)
 		lists   = evm.table[SLOAD].dynamicGas != nil // EIP-2929 prices SLOAD by warmth
+		refund  = evm.table[SSTORE].clearingRefund
 		base    = unsafe.Pointer(&f.words[0])
 		sp      = unsafe.Add(base, len(st.data)*32)
 		gas     = c.Gas
@@ -726,6 +747,44 @@ func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
 			}
 			slot(sp, 1).loadWord(unsafe.Pointer(&value))
 			continue
+		case uint16(SSTORE):
+			if flat == nil || refund == 0 {
+				break
+			}
+			if gas <= params.SstoreSentryGasEIP2200 {
+				return nil, ErrOutOfGas
+			}
+			if evm.readOnly {
+				return nil, ErrWriteProtection
+			}
+			key, value := common.Hash((*uint256.Int)(slot(sp, 1)).Bytes32()), common.Hash((*uint256.Int)(slot(sp, 2)).Bytes32())
+			cost, add, sub := flat.store(&c.address, &key, &value, refund)
+			if sub != 0 {
+				flat.SubRefund(sub)
+			}
+			if add != 0 {
+				flat.AddRefund(add)
+			}
+			if gas < cost {
+				return nil, ErrOutOfGas
+			}
+			gas -= cost
+			sp = unsafe.Add(sp, -64)
+			continue
+		case uint16(MCOPY):
+			// Copy within the current memory size; growth takes the table entry.
+			d, src, l, have := slot(sp, 1), slot(sp, 2), slot(sp, 3), uint64(len(mem.store))
+			if d[1]|d[2]|d[3]|src[1]|src[2]|src[3]|l[1]|l[2]|l[3] != 0 || l[0] == 0 || l[0] > have || d[0] > have-l[0] || src[0] > have-l[0] {
+				break
+			}
+			if cost := (l[0] + 31) / 32 * params.CopyGas; gas < cost {
+				return nil, ErrOutOfGas
+			} else {
+				gas -= cost
+			}
+			copy(mem.store[d[0]:d[0]+l[0]], mem.store[src[0]:src[0]+l[0]])
+			sp = unsafe.Add(sp, -96)
+			continue
 		case uint16(TLOAD):
 			if flat == nil {
 				break
@@ -796,7 +855,7 @@ func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
 		case linkOp:
 			if item.arg == 0 {
 				at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
-				n = s.entry(int(item.pc))
+				n = s.entry(int(item.pc), eager)
 				s.items[at].arg = uint32(n + 1)
 				goto moved
 			}
@@ -839,8 +898,9 @@ func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
 			continue
 		}
 		at = int(uintptr(unsafe.Pointer(item))-uintptr(items)) >> 4
-		if n = s.target(uint64(item.pc)); n < 0 {
-			return nil, ErrInvalidJump
+		if n = s.target(uint64(item.pc), eager); n < 0 {
+			f.pc = uint64(item.pc)
+			goto unresolved
 		}
 		s.items[at].arg = uint32(n + 1)
 		goto moved
@@ -860,13 +920,22 @@ func (evm *EVM) scheduled(f *frameSlab, ip int) ([]byte, error) {
 				}
 			}
 		}
-		if n = s.target(dest[0]); n < 0 {
-			return nil, ErrInvalidJump
+		if n = s.target(dest[0], eager); n < 0 {
+			f.pc = dest[0]
+			goto unresolved
 		}
 	moved:
 		// Compilation may have reallocated the schedule.
 		items, words = unsafe.Pointer(unsafe.SliceData(s.items)), unsafe.Pointer(unsafe.SliceData(s.words))
 		next = unsafe.Add(items, n*16)
+		continue
+	unresolved:
+		if n == invalidTarget {
+			return nil, ErrInvalidJump
+		}
+		// Tier 0 takes over at the destination in f.pc.
+		st.data, c.Gas = f.words[:int(uintptr(sp)-uintptr(base))>>5], gas
+		return nil, errTier
 	}
 }
 func (evm *EVM) executeOp(f *frameSlab, op OpCode) ([]byte, error) {
