@@ -13,6 +13,7 @@ import (
 )
 
 type frameSlab struct {
+	heat     heatEntry // analysis state of init code, which no cache holds
 	contract Contract
 	words    [1024]U256
 	stack    Stack
@@ -32,6 +33,11 @@ func (evm *EVM) slab(depth int) *frameSlab {
 
 // Release returns frame storage after the owner finishes using the EVM.
 func (evm *EVM) Release() {
+	evm.cache.firstHeat.plan.release()
+	for _, entry := range evm.cache.entries {
+		entry.plan.release()
+	}
+	evm.cache = CodeCache{}
 	for i, f := range evm.frames {
 		f.scope = ScopeContext{}
 		f.contract = Contract{}
@@ -57,8 +63,11 @@ func (evm *EVM) frame(c *Contract) *frameSlab {
 	f.pc = 0
 	return f
 }
+// heat returns the analysis state for a contract's code. Init code has no
+// stable identity, so it gets the frame's own entry, reset for this run.
 func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 	if c.CodeHash == (common.Hash{}) {
+		*local = heatEntry{}
 		return local
 	}
 	cache := evm.Config.Cache
@@ -83,6 +92,7 @@ func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 	if entry == nil {
 		if len(cache.entries) >= 1024 {
 			clear(cache.entries)
+			cache.recent = [8]recentHeat{}
 		}
 		entry = new(heatEntry)
 		cache.entries[k] = entry
@@ -90,6 +100,7 @@ func (evm *EVM) heat(c *Contract, local *heatEntry) *heatEntry {
 	*recent = recentHeat{k, entry}
 	return entry
 }
+
 // errTier asks runFast to continue at f.pc in the other tier.
 var errTier = errors.New("switch execution tier")
 
@@ -98,20 +109,20 @@ var errTier = errors.New("switch execution tier")
 // that alternates between them cannot grow the Go stack.
 func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 	c := f.scope.Contract
+	heat := evm.heat(c, &f.heat)
+	c.schedule, c.jumps = nil, &heat.anchors
 	if evm.Config.Tier == Tier0 || uint64(len(c.Code)) > 1<<30 {
 		return evm.baseline(f, nil)
 	}
-	var local heatEntry
-	heat := evm.heat(c, &local)
 	// A warm contract compiles eagerly from its entry point. A cold one
 	// starts in Tier 0 and compiles only the loops that prove hot.
 	eager := evm.Config.Tier == Tier1 || heat.calls >= hotCalls
 	if !eager {
 		heat.calls++
 	}
-	for compiled := eager; ; compiled = !compiled {
-		var res []byte
-		var err error
+	var res []byte
+	err := errTier
+	for compiled := eager; err == errTier; compiled = !compiled {
 		if compiled {
 			if heat.plan == nil {
 				heat.plan = newSchedule(c.Code, evm.table)
@@ -121,10 +132,14 @@ func (evm *EVM) runFast(f *frameSlab) ([]byte, error) {
 		} else {
 			res, err = evm.baseline(f, heat)
 		}
-		if err != errTier {
-			return res, err
-		}
 	}
+	if heat == &f.heat && heat.plan != nil {
+		// Nothing else can reach the schedule of init code.
+		c.schedule = nil
+		heat.plan.recycle()
+		heat.plan = nil
+	}
+	return res, err
 }
 
 // baseline is Tier 0. It decodes one opcode at a time from f.pc, checks its
@@ -340,6 +355,8 @@ func (evm *EVM) baseline(f *frameSlab, heat *heatEntry) ([]byte, error) {
 				c.Gas = gas
 				return nil, nil
 			}
+			// The byte after a jump opcode starts an instruction.
+			c.jumps.add(pc + 1)
 			dest := slot(sp, 1)
 			sp = unsafe.Add(sp, -32)
 			if op == JUMPI {

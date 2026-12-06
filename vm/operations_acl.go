@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -68,28 +69,29 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 // excluding the cold access surcharge. It returns the refund counter changes
 // separately; the subtraction applies first.
 func sstoreCost(current, original, value *common.Hash, clearingRefund uint64) (cost, add, sub uint64) {
-	if *current == *value { // noop (1)
+	if sameHash(current, value) { // noop (1)
 		return params.WarmStorageReadCostEIP2929, 0, 0 // SLOAD_GAS
 	}
-	if *original == *current {
-		if *original == (common.Hash{}) { // create slot (2.1.1)
+	zero := &common.Hash{}
+	if sameHash(original, current) {
+		if sameHash(original, zero) { // create slot (2.1.1)
 			return params.SstoreSetGasEIP2200, 0, 0
 		}
-		if *value == (common.Hash{}) { // delete slot (2.1.2b)
+		if sameHash(value, zero) { // delete slot (2.1.2b)
 			add = clearingRefund
 		}
 		// SSTORE_RESET_GAS is redefined as 5000 - COLD_SLOAD_COST.
 		return params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929, add, 0 // write existing slot (2.1.2)
 	}
-	if *original != (common.Hash{}) {
-		if *current == (common.Hash{}) { // recreate slot (2.2.1.1)
+	if !sameHash(original, zero) {
+		if sameHash(current, zero) { // recreate slot (2.2.1.1)
 			sub = clearingRefund
-		} else if *value == (common.Hash{}) { // delete slot (2.2.1.2)
+		} else if sameHash(value, zero) { // delete slot (2.2.1.2)
 			add = clearingRefund
 		}
 	}
-	if *original == *value {
-		if *original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
+	if sameHash(original, value) {
+		if sameHash(original, zero) { // reset to original inexistent slot (2.2.2.1)
 			add += params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929
 		} else { // reset to original existing slot (2.2.2.2)
 			// SSTORE_RESET_GAS less SLOAD_GAS, both as redefined by EIP-2929.
@@ -97,6 +99,14 @@ func sstoreCost(current, original, value *common.Hash, clearingRefund uint64) (c
 		}
 	}
 	return params.WarmStorageReadCostEIP2929, add, sub // dirty update (2.2)
+}
+
+// sameHash compares a word at a time; array equality on 32 bytes is a call.
+func sameHash(a, b *common.Hash) bool {
+	return binary.LittleEndian.Uint64(a[24:]) == binary.LittleEndian.Uint64(b[24:]) &&
+		binary.LittleEndian.Uint64(a[16:]) == binary.LittleEndian.Uint64(b[16:]) &&
+		binary.LittleEndian.Uint64(a[8:]) == binary.LittleEndian.Uint64(b[8:]) &&
+		binary.LittleEndian.Uint64(a[:]) == binary.LittleEndian.Uint64(b[:])
 }
 
 // gasSLoadEIP2929 calculates dynamic gas for SLOAD according to EIP-2929

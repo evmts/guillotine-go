@@ -2,6 +2,7 @@ package vm
 
 import (
 	"encoding/binary"
+	"sync"
 	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -36,7 +37,50 @@ type codeKey struct {
 type heatEntry struct {
 	calls, backedges int
 	plan             *schedule
+	anchors          anchors
 }
+
+// anchors remembers instruction boundaries that execution has established:
+// for each 64-byte bucket of code, direct-mapped, one plus the lowest known
+// boundary. A jump destination near an anchor is proven by decoding forward
+// from it, which is cheaper than the backward proof from nothing.
+type anchors [64]uint32
+
+func (a *anchors) add(pc uint64) {
+	i := pc >> 6 & 63
+	if at := uint64(a[i]) - 1; a[i] == 0 || at>>6 != pc>>6 || at > pc {
+		a[i] = uint32(pc + 1)
+	}
+}
+
+// prove decodes forward to dest from an anchor in its bucket or the two
+// before it. It reports known as false when none is that close.
+func (a *anchors) prove(code []byte, dest uint64) (boundary, known bool) {
+	for b, n := dest>>6, 0; n < 3; b, n = b-1, n+1 {
+		at, ok := uint64(a[b&63])-1, a[b&63] != 0
+		if b == 0 && (!ok || at>>6 != 0) {
+			at, ok = 0, true // the first byte is always an instruction
+		}
+		if ok && at>>6 == b && at <= dest {
+			for at < dest {
+				at += 1 + uint64(pushLen[code[at]])
+			}
+			return at == dest, true
+		}
+		if b == 0 {
+			break
+		}
+	}
+	return false, false
+}
+
+// pushLen is the immediate size of each opcode.
+var pushLen = func() (t [256]uint8) {
+	for op := PUSH1; op <= PUSH32; op++ {
+		t[op] = uint8(op-PUSH1) + 1
+	}
+	return
+}()
 
 // Promotion thresholds. Compilation is lazy, so its cost follows the code
 // that runs and not the size of the contract.
@@ -115,6 +159,7 @@ type schedule struct {
 	// labels maps a byte offset to its label through pages of 256 offsets,
 	// allocated when a region is first compiled.
 	labels []*[256]uint32
+	free   []*[256]uint32 // cleared pages of a recycled schedule
 	ops    []pending
 }
 
@@ -126,8 +171,40 @@ type pending struct {
 	pc      uint32
 }
 
+// schedules recycles the buffers of schedules whose owner released them.
+var schedules = sync.Pool{New: func() any { return new(schedule) }}
+
 func newSchedule(code []byte, table *JumpTable) *schedule {
-	return &schedule{code: code, table: table, labels: make([]*[256]uint32, len(code)>>8+1), items: make([]DispatchItem, 0, 128)}
+	s := schedules.Get().(*schedule)
+	s.code, s.table = code, table
+	if n := len(code)>>8 + 1; cap(s.labels) < n {
+		s.labels = make([]*[256]uint32, n)
+	} else {
+		s.labels = s.labels[:n]
+	}
+	if s.items == nil {
+		s.items = make([]DispatchItem, 0, 128)
+	}
+	return s
+}
+
+// release recycles the schedule of a cache entry, if it has one.
+func (s *schedule) release() {
+	if s != nil {
+		s.recycle()
+	}
+}
+
+// recycle returns the buffers once no frame or cache refers to the schedule.
+func (s *schedule) recycle() {
+	for i, page := range s.labels {
+		if page != nil {
+			*page = [256]uint32{}
+			s.free, s.labels[i] = append(s.free, page), nil
+		}
+	}
+	s.items, s.words, s.ops, s.code, s.table = s.items[:0], s.words[:0], s.ops[:0], nil, nil
+	schedules.Put(s)
 }
 func (s *schedule) label(pc int) uint32 {
 	if page := s.labels[pc>>8]; page != nil {
@@ -138,7 +215,11 @@ func (s *schedule) label(pc int) uint32 {
 func (s *schedule) setLabel(pc int, l uint32) {
 	page := s.labels[pc>>8]
 	if page == nil {
-		page = new([256]uint32)
+		if n := len(s.free); n > 0 {
+			page, s.free = s.free[n-1], s.free[:n-1]
+		} else {
+			page = new([256]uint32)
+		}
 		s.labels[pc>>8] = page
 	}
 	page[pc&255] = l
@@ -211,6 +292,11 @@ func (s *schedule) compile(pc int, eager bool) int {
 			s.items = append(s.items, DispatchItem{op: linkOp, pc: uint32(pc)})
 			break
 		}
+	}
+	// The dispatch loop steps its item pointer before it decodes an item, so
+	// keep the address after the last item inside the allocation.
+	if len(s.items) == cap(s.items) {
+		s.items = append(s.items, DispatchItem{})[:len(s.items)]
 	}
 	return first
 }
@@ -476,7 +562,7 @@ func instructionBoundary(code []byte, target int) bool {
 	for {
 		prev := at
 		for d := 1; d <= min(32, at); d++ {
-			if pushSize(OpCode(code[at-d])) >= d {
+			if int(pushLen[code[at-d]]) >= d {
 				at -= d
 				break
 			}
@@ -486,7 +572,7 @@ func instructionBoundary(code []byte, target int) bool {
 		}
 	}
 	for at < target {
-		at += 1 + pushSize(OpCode(code[at]))
+		at += 1 + int(pushLen[code[at]])
 	}
 	return at == target
 }

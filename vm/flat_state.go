@@ -420,7 +420,7 @@ func (s *FlatState) store(a *common.Address, k, v *common.Hash, clearingRefund u
 		cost = params.ColdSloadCostEIP2929
 	}
 	price, add, sub := sstoreCost(&e.current, &e.original, v, clearingRefund)
-	if e.current != *v {
+	if !sameHash(&e.current, v) {
 		if s.buffered {
 			e.dirty = true
 		} else {

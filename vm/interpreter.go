@@ -117,6 +117,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	}
 	slab := evm.frame(contract)
 	contract.Input = input
+	// A reused Contract may carry analysis of an earlier run.
+	contract.schedule, contract.jumps = nil, nil
 	if evm.Config.Tracer == nil && !evm.chainRules.IsEIP4762 && len(evm.Config.ExtraEips) == 0 {
 		ret, err = evm.runFast(slab)
 		slab.scope.Contract = nil
