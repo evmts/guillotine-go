@@ -30,3 +30,16 @@ func BenchmarkFixedKeccak(b *testing.B) {
 		copy(in[:32], out[:])
 	}
 }
+
+func TestFixedKeccakUnsupportedLengths(t *testing.T) {
+	for _, size := range []int{0, 1, 31, 33, 63, 65, 135, 136, 137, 200} {
+		want := common.Hash{0: 0xa5, 31: 0x5a}
+		out := want
+		if fixedKeccak(make([]byte, size), &out) {
+			t.Fatalf("fixedKeccak accepted input length %d", size)
+		}
+		if out != want {
+			t.Fatalf("fixedKeccak changed output for input length %d: got %x, want %x", size, out, want)
+		}
+	}
+}
