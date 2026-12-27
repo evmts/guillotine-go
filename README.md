@@ -32,7 +32,7 @@ The VM adapts go-ethereum v1.16.9 opcode semantics, gas tables and transaction h
 
 ## Run on Cloudflare
 
-The wrapper restores the toolchain, fixtures, and workloads inside the container. Set `USE_BUILD_CACHE=1` to restore the shared Go cache, or `SAVE_BUILD_CACHE=1` to publish a refreshed cache after a successful command.
+The wrapper restores the toolchain, fixtures, and workloads inside the container. If the toolchain archive is missing from R2, it downloads Go 1.27.4 and verifies its SHA-256 digest. The standard build uses Go modules and can run without the optional native archive. Set `USE_BUILD_CACHE=1` to restore the shared Go cache, or `SAVE_BUILD_CACHE=1` to publish a refreshed cache after a successful command.
 
 ```sh
 USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'go test ./...'

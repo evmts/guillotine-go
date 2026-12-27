@@ -70,7 +70,7 @@ func PreState(alloc types.GenesisAlloc) (*state.StateDB, *triedb.Database, error
 	}
 	for addr, a := range alloc {
 		balance, overflow := uint256.FromBig(a.Balance)
-		if overflow || balance == nil {
+		if overflow || balance == nil || a.Balance.Sign() < 0 {
 			return nil, trie, fmt.Errorf("invalid balance for %s", addr)
 		}
 		s.SetBalance(addr, balance, tracing.BalanceChangeUnspecified)

@@ -5,7 +5,8 @@
 # Environment flags:
 #   NEED_EEST=1       Download & extract EEST tests@v21.0.3 (66,652 cases Frontier..Osaka) into /tmp/eest
 #   NEED_BENCH=1      Download & extract Zig guillotine-compare + 45 cross-EVM workloads into /tmp/bins and /tmp/workloads
-#   USE_BUILD_CACHE=1 Restore/save Go build & module cache from R2 (cache/guillotine-go-cache.tzst)
+#   USE_BUILD_CACHE=1 Restore Go build & module cache from R2 (cache/guillotine-go-cache.tzst)
+#   SAVE_BUILD_CACHE=1 Save the Go build & module cache to R2 after a successful command
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,9 +49,35 @@ if ! command -v zstd >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1 || ! dp
 fi
 mkdir -p /opt/go /opt/evm-deps /tmp/bins /tmp/workloads /tmp/eest /root/go /root/.cache/go-build
 PIDS=()
-curl -fsS "$GO_URL" | zstd -dcq | tar -xf - -C / &
+# A fresh R2 bucket has neither bootstrap archive. Only a missing object
+# permits the fallback. Other HTTP errors and damaged archives must fail.
+download_bundle() {
+  local code
+  code=$(curl -sS -o "$2" -w "%{http_code}" "$1") || exit 1
+  case "$code" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) echo "R2 bootstrap download failed (HTTP $code)" >&2; exit 1 ;;
+  esac
+}
+(
+  if download_bundle "$GO_URL" /tmp/go.tzst; then
+    tar --zstd -xf /tmp/go.tzst -C /
+  else
+    grep -qxF "go 1.27.4" /work/go.mod
+    curl -fsSL --retry 3 https://go.dev/dl/go1.27.4.linux-amd64.tar.gz -o /tmp/go.tgz
+    echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go.tgz" | sha256sum -c -
+    tar -xzf /tmp/go.tgz -C /opt
+  fi
+) &
 PIDS+=($!)
-curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
+(
+  if download_bundle "$DEPS_URL" /tmp/deps.tzst; then
+    tar --zstd -xf /tmp/deps.tzst -C /opt
+  else
+    echo "Optional native bundle missing, using Go module dependencies" >&2
+  fi
+) &
 PIDS+=($!)
 if [[ "$NEED_EEST" == "1" ]]; then
   curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &
