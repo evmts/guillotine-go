@@ -30,6 +30,27 @@ The benchmark report includes the paired timings, trace comparisons and reproduc
 
 The VM adapts go-ethereum v1.16.9 opcode semantics, gas tables and transaction handling. The pinned library supplies trie persistence, RLP, and cryptographic precompiles. See [NOTICE.md](NOTICE.md) for provenance and licensing.
 
+## DUP comparison branches
+
+[The Z3 model](verify/dup_compare_jumpi.smt2) compares two sequential DUP
+operations with the fused operand reads for arbitrary 256-bit words and
+legal heights. The second DUP reads the first copy at depth one and the
+original stack at depth minus one otherwise. Expect `sat` for the alias
+and distinct-operand witnesses, then `unsat` for a counterexample.
+
+`TestDupCompareJumpi` runs all 256 depth pairs with LT, GT and EQ in each
+tier. Ordered, reversed, equal and seeded random inputs exercise both branch
+outcomes where possible. At heights 16 and 1,022 it checks the branch,
+top 16 words and gas. Heights 1,023 and 1,024 must fault on stack overflow.
+The test also requires Tier 1 to emit the fusion.
+
+Run Z3 in a container with Z3 installed. Run the Go checks with the wrapper.
+
+```sh
+z3 verify/dup_compare_jumpi.smt2
+USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'go test ./vm -run "TestTierEquivalence|TestDupCompareJumpi"'
+```
+
 ## Run on Cloudflare
 
 The wrapper restores the toolchain, fixtures, and workloads inside the container. If the toolchain archive is missing from R2, it downloads Go 1.27.4 and verifies its SHA-256 digest. The standard build uses Go modules and can run without the optional native archive. Set `USE_BUILD_CACHE=1` to restore the shared Go cache, or `SAVE_BUILD_CACHE=1` to publish a refreshed cache after a successful command.
