@@ -241,3 +241,39 @@ func TestColdFrameAllocations(t *testing.T) {
 		t.Fatalf("cold execution with reusable slab allocated %.1f objects", allocations)
 	}
 }
+
+func TestMCOPYTierEquivalence(t *testing.T) {
+	word := make([]byte, 32)
+	for i := range word {
+		word[i] = byte(i + 1)
+	}
+	// PUSH32, PUSH0, MSTORE cost 11 including the first memory word.
+	init := append(append([]byte{0x7f}, word...), 0x5f, 0x52)
+	// Size zero, PUSH32 max, DUP1, MCOPY. Neither offset expands memory.
+	zero := append([]byte{0x5f, 0x7f}, bytes.Repeat([]byte{0xff}, 32)...)
+	zero = append(zero, 0x80, 0x5e)
+	for _, tc := range []struct {
+		name string
+		ops  []byte
+		want []byte
+		gas  uint64
+	}{
+		{"overlap", []byte{0x60, 32, 0x5f, 0x60, 1, 0x5e}, append([]byte{1}, word...), 11 + 8 + 6 + 3 + 5},
+		{"zero at maximum offsets", zero, word, 11 + 8 + 3 + 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := append(bytes.Clone(init), tc.ops...)
+			code = append(code, 0x60, byte(len(tc.want)), 0x5f, 0xf3)
+			for _, tier := range []Tier{Tier0, Tier1} {
+				e := &EVM{Config: Config{Tier: tier}, table: &osakaInstructionSet}
+				c := NewContract(common.Address{}, common.Address{}, new(uint256.Int), tc.gas)
+				c.SetCallCode(crypto.Keccak256Hash(code), code)
+				out, err := e.Run(c, nil, false)
+				e.Release()
+				if err != nil || c.Gas != 0 || !bytes.Equal(out, tc.want) {
+					t.Fatalf("tier %v: output %x, gas left %d, error %v", tier, out, c.Gas, err)
+				}
+			}
+		})
+	}
+}
