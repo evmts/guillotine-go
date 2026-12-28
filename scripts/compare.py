@@ -7,6 +7,7 @@ machine conditions. The summary reports the median over rounds.
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -16,7 +17,14 @@ def measure(binary, engine, path, mode, samples, warmup):
             "--min-samples", str(samples), "--max-samples", str(samples),
             "--warmup", str(warmup), "--target-ms", "0"]
     row = json.loads(subprocess.check_output(args))
-    if (row["status"], row["engine"], row["mode"], row["samples" if engine == "guillotine-go" else "sample_count"]) != ("ok", engine, mode, samples):
+    count = "samples" if engine == "guillotine-go" else "sample_count"
+    if (not isinstance(row, dict) or row.get("status") != "ok" or row.get("engine") != engine
+            or row.get("mode") != mode or type(row.get(count)) is not int or row[count] != samples
+            or type(row.get("success")) is not bool
+            or type(row.get("gas_used")) is not int or row["gas_used"] < 0
+            or not isinstance(row.get("output_hex"), str)
+            or not re.fullmatch(r"0x(?:[a-fA-F0-9]{2})*", row["output_hex"])
+            or type(row.get("median_ns")) not in (int, float) or not 0 < row["median_ns"] < math.inf):
         raise ValueError(f"invalid result for {path.name} {mode}: {row}")
     return row
 
@@ -31,18 +39,22 @@ def main():
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
+    if args.samples < 1 or args.rounds < 1 or args.warmup < 0:
+        parser.error("samples and rounds must be positive and warmup nonnegative")
     root = Path("/tmp/workloads")
     entries = json.loads((root / "manifest.json").read_bytes())["workloads"]
-    if len(entries) != 45 or len({w["file"] for w in entries}) != 45:
+    if len(entries) != 45 or any(len({w[key] for w in entries}) != 45 for key in ("name", "file")):
         raise ValueError("expected 45 distinct manifest entries")
     times = {}  # (workload, mode) -> engine -> one median per round
-    failed = False
     for number in range(1, args.rounds + 1):
         passed = 0
         for w in entries:
             for mode in ("cold", "warm"):
                 def run(binary, engine):
-                    return measure(binary, engine, root / w["file"], mode, args.samples, args.warmup)
+                    row = measure(binary, engine, root / w["file"], mode, args.samples, args.warmup)
+                    if row.get("workload") != w["name"]:
+                        raise ValueError(f"{engine} returned the wrong workload for {w['file']}")
+                    return row
                 ref = run("/tmp/bins/guillotine-compare", "guillotine")
                 result = run(args.binary, "guillotine-go")
                 rows = [result]
@@ -62,7 +74,8 @@ def main():
                                       zig_ns=ref["median_ns"], go_ns=result["median_ns"],
                                       before_ns=rows[-1]["median_ns"] if args.baseline else None)), flush=True)
         print(f"round={number} parity={passed}/90", flush=True)
-        failed = failed or passed != 90
+        if passed != 90:
+            return 1
 
     def cell(name, mode, engine):
         values = times[(name, mode)][engine]
@@ -83,7 +96,7 @@ def main():
             line += (f", before/zig geomean {geomean(before):.2f}, before/after geomean {geomean(speedup):.2f}, "
                      f"faster in {sum(s > 1 for s in speedup)} of 45")
         print(line, flush=True)
-    return failed
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
