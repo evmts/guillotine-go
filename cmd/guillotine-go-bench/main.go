@@ -188,6 +188,9 @@ func run() (err error) {
 	steps := flag.String("trace", "", "write canonical opcode NDJSON to path or -")
 	profile := flag.String("trace-profile", "", "write a dispatch and opcode profile to path or -")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	}
 	if *steps != "" && *profile != "" {
 		return errors.New("select one trace format")
 	}

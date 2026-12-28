@@ -11,6 +11,15 @@ binary = sys.argv[1]
 paths = sys.argv[2:] or [f"/tmp/workloads/{name}.json" for name in
                          ("factorial", "loop_staticcall", "loop_storage",
                           "loop_transient_storage", "precompile_sha256")]
+
+# A positional argument stops flag parsing and would silently hide --mode.
+args = [binary, "--workload", paths[0] if sys.argv[2:] else "factorial"]
+bad = subprocess.run(args + ["extra", "--mode", "cold"], capture_output=True)
+assert bad.returncode != 0 and not bad.stdout and b'unexpected argument "extra"' in bad.stderr, bad
+cold = json.loads(subprocess.check_output(
+    args + ["--mode", "cold", "--warmup", "0", "--min-samples", "1", "--target-ms", "0"]))
+assert cold["mode"] == "cold"
+
 word = re.compile(r"0x(?:0|[1-9a-f][0-9a-f]{0,63})")
 for path in paths:
     args = [binary, "--workload", path, "--warmup", "3"]
