@@ -1,0 +1,13 @@
+{
+  "README.md": [
+    "vm/dispatch_test.go",
+    "vm/dup_compare_jumpi_test.go",
+    "vm/flat_state_test.go",
+    "vm/memory_history_test.go",
+    "vm/keccak_amd64_test.go",
+    "vm/buffered_call_test.go",
+    "vm/crypto_test.go",
+    "transition/apply_test.go",
+    "chain/prestate_test.go"
+  ]
+}

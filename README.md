@@ -48,20 +48,20 @@ Run Z3 in a container with Z3 installed. Run the Go checks with the wrapper.
 
 ```sh
 z3 verify/dup_compare_jumpi.smt2
-USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'go test ./vm -run "TestTierEquivalence|TestDupCompareJumpi"'
+./scripts/cf_run.sh 'go test ./vm -run "TestTierEquivalence|TestDupCompareJumpi"'
 ```
 
 ## Run on Cloudflare
 
-The wrapper restores the toolchain, fixtures, and workloads inside the container. If the toolchain archive is missing from R2, it downloads Go 1.27.4 and verifies its SHA-256 digest. The standard build uses Go modules and can run without the optional native archive. Set `USE_BUILD_CACHE=1` to restore the shared Go cache, or `SAVE_BUILD_CACHE=1` to publish a refreshed cache after a successful command.
+The wrapper restores the toolchain, fixtures, and workloads inside the container. If the toolchain archive is missing from R2, it downloads Go 1.27.4 and verifies its SHA-256 digest. The standard build uses Go modules and can run without the optional native archive. The commands below work without a shared Go build cache. Only set `USE_BUILD_CACHE=1` if that archive exists. A missing build cache stops the wrapper before it runs the tests. Set `SAVE_BUILD_CACHE=1` to publish a refreshed cache after a successful command.
 
 ```sh
-USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'go test ./...'
+./scripts/cf_run.sh 'go test ./...'
 
 # Every state test in adaptive, Tier 0 and Tier 1 execution.
-NEED_EEST=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'scripts/eest.sh'
+NEED_EEST=1 ./scripts/cf_run.sh 'scripts/eest.sh'
 
-NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
+NEED_BENCH=1 ./scripts/cf_run.sh '
   GOAMD64=v3 go build -o /tmp/guillotine-go-bench ./cmd/guillotine-go-bench
   /tmp/guillotine-go-bench --workload /tmp/workloads/counter.json \
     --engine guillotine-go --mode warm --warmup 5 \
@@ -70,7 +70,7 @@ NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
 '
 
 # The release gate: all of the above, with race tests and timing rounds.
-NEED_EEST=1 NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh 'scripts/verify.sh'
+NEED_EEST=1 NEED_BENCH=1 ./scripts/cf_run.sh 'scripts/verify.sh'
 ```
 
 The benchmark command automatically uses the checked-in CPU profile. Build with `-pgo=off` for an unprofiled binary. A successful benchmark emits one JSON record with verification results and sample statistics. A failed preflight emits the Zig failure record before sampling.
@@ -82,7 +82,7 @@ The benchmark command automatically uses the checked-in CPU profile. Build with 
 `--trace-profile` times an ordinary call, then replays it to count adaptive dispatches and individual opcodes. A warm profile uses the same preflight and warmups for timing and dispatch counting. Trigrams stay within their call frame. Both flags accept a file path or `-` for stdout.
 
 ```sh
-NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
+NEED_BENCH=1 ./scripts/cf_run.sh '
   GOAMD64=v3 go build -o /tmp/bench ./cmd/guillotine-go-bench
   /tmp/bench --workload factorial --trace /tmp/factorial.ndjson
   head -n 2 /tmp/factorial.ndjson
@@ -96,3 +96,15 @@ NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh '
 Construct a `vm.BlockContext` with block fields, transfer callbacks and historical block hashes. Pass the chain configuration and a `vm.NewBufferedState(db)` to `vm.NewEVM`. Execute a signed envelope with `transition.ApplyTransaction`, a decoded message with `transition.ApplyMessage`, or a frame with `evm.Call`. For direct calls, set the transaction context and prepare the access list first.
 
 Use one EVM and state wrapper per goroutine. Finalise accepted transactions through the state wrapper before computing the trie root. On a transaction validation error, restore the pre-transaction state snapshot and gas pool. `evm.Release()` returns frame slabs and the schedules of the EVM's own code cache to shared pools, and `(*vm.FlatState).Release()` does the same for the state tables; use neither object afterwards. Route every code and account mutation through the state wrapper, which caches contract code. A `vm.CodeCache` may be shared across sequential EVM instances on one goroutine.
+
+## Checking documented behavior
+
+The [dispatch tests](vm/dispatch_test.go) run 4,000 seeded programs through all three execution modes. The [jump tests](vm/dup_compare_jumpi_test.go) check that Tier 1 emits the fused operation. The [memory tests](vm/memory_history_test.go) include overlapping intervals.
+
+Run the selected checks in a Cloudflare Container from the repository root.
+
+```sh
+./scripts/cf_run.sh 'go test -count=1 -v ./...'
+```
+
+Update this page in the same change as a [linked test](.smithers/doc-tests.json). The [Smithers check](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md) on GitHub checks that dependency. Compilation and test execution stay in Cloudflare.
